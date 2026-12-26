@@ -97,3 +97,11 @@ pub fn exclude_from_dumps(ptr: *mut u8, len: usize) -> Result<()> {
     let _ = (ptr, len);
     Ok(())
 }
+/// Returns committed pages to the reserved state. They must be unlocked:
+/// Linux does not discard locked pages.
+pub fn decommit(ptr: *mut u8, len: usize) {
+    // SAFETY: The range belongs to the caller. A failure only keeps the
+    // memory in use.
+    unsafe { libc::madvise(ptr as *mut libc::c_void, len, libc::MADV_DONTNEED) };
+    let _ = protect(ptr, len, Protection::None);
+}

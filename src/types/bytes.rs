@@ -1,8 +1,8 @@
 //! Dynamic-size protected byte buffer.
 
-use crate::alloc::ProtectedAlloc;
+use crate::alloc::{zeroize_slice, ProtectedAlloc};
 use crate::error::Result;
-use crate::policy::Policy;
+use crate::policy::{Options, Policy};
 use crate::traits::{
     Expose, ExposeGuard, ExposeGuardMut, ExposeGuarded, ExposeGuardedMut, ExposeMut,
 };
@@ -32,9 +32,9 @@ use core::fmt;
 /// assert!(key_data.iter().all(|&b| b == 0));
 /// ```
 pub struct ShroudedBytes {
-    alloc: ProtectedAlloc,
-    len: usize,
-    policy: Policy,
+    pub(super) alloc: ProtectedAlloc,
+    pub(super) len: usize,
+    pub(super) options: Options,
 }
 
 impl ShroudedBytes {
@@ -47,10 +47,18 @@ impl ShroudedBytes {
 
     /// Creates a new `ShroudedBytes` with a specific policy.
     pub fn from_slice_with_policy(source: &mut [u8], policy: Policy) -> Result<Self> {
+        Self::from_slice_in(source, policy.into())
+    }
+
+    pub(crate) fn from_slice_in(source: &mut [u8], options: Options) -> Result<Self> {
         let len = source.len();
-        let mut alloc = ProtectedAlloc::new(len, policy)?;
+        let mut alloc = ProtectedAlloc::new(len, options)?;
         alloc.write_and_zeroize_source(source)?;
-        Ok(Self { alloc, len, policy })
+        Ok(Self {
+            alloc,
+            len,
+            options,
+        })
     }
 
     /// Creates a new `ShroudedBytes` of the given length, initialized with a closure.
@@ -81,17 +89,28 @@ impl ShroudedBytes {
     where
         F: FnOnce(&mut [u8]),
     {
-        let mut alloc = ProtectedAlloc::new(len, policy)?;
+        Self::new_with_in(len, policy.into(), f)
+    }
+
+    pub(crate) fn new_with_in<F>(len: usize, options: Options, f: F) -> Result<Self>
+    where
+        F: FnOnce(&mut [u8]),
+    {
+        let mut alloc = ProtectedAlloc::new(len, options)?;
         f(alloc.as_mut_slice());
-        Ok(Self { alloc, len, policy })
+        Ok(Self {
+            alloc,
+            len,
+            options,
+        })
     }
 
     /// Creates an empty `ShroudedBytes`.
     pub fn empty() -> Result<Self> {
         Ok(Self {
-            alloc: ProtectedAlloc::new(0, Policy::default())?,
+            alloc: ProtectedAlloc::new(0, Options::default())?,
             len: 0,
-            policy: Policy::default(),
+            options: Options::default(),
         })
     }
 
@@ -107,6 +126,20 @@ impl ShroudedBytes {
         self.len == 0
     }
 
+    /// Shortens the data to `len` bytes and wipes the rest. Does nothing if it
+    /// is no longer than that already.
+    ///
+    /// The value keeps all of its memory.
+    ///
+    /// # Panics
+    /// Panics if the memory is inaccessible after guarded access.
+    pub fn truncate(&mut self, len: usize) {
+        if len < self.len {
+            zeroize_slice(&mut self.expose_mut()[len..]);
+            self.len = len;
+        }
+    }
+
     /// Creates a clone of this `ShroudedBytes`.
     ///
     /// Returns `Err(ShroudError::RegionLocked)` if the memory is currently
@@ -118,12 +151,14 @@ impl ShroudedBytes {
         if self.alloc.is_protected() {
             return Err(crate::error::ShroudError::RegionLocked);
         }
-        let mut alloc = ProtectedAlloc::new(self.len, self.policy)?;
-        alloc.as_mut_slice().copy_from_slice(&self.alloc.read());
+        let mut alloc = ProtectedAlloc::new(self.len, self.options)?;
+        alloc
+            .as_mut_slice()
+            .copy_from_slice(&self.alloc.read()[..self.len]);
         Ok(Self {
             alloc,
             len: self.len,
-            policy: self.policy,
+            options: self.options,
         })
     }
 }
@@ -146,7 +181,7 @@ impl ExposeMut for ShroudedBytes {
 
 impl ExposeGuarded for ShroudedBytes {
     fn expose_guarded(&self) -> Result<ExposeGuard<'_, [u8]>> {
-        if self.policy.protection_enabled() {
+        if self.options.policy.protection_enabled() {
             self.alloc.begin_read()?;
             let alloc_ref = &self.alloc;
             let data = &self.alloc.as_slice()[..self.len];
@@ -162,7 +197,7 @@ impl ExposeGuarded for ShroudedBytes {
 
 impl ExposeGuardedMut for ShroudedBytes {
     fn expose_guarded_mut(&mut self) -> Result<ExposeGuardMut<'_, [u8]>> {
-        if self.policy.protection_enabled() {
+        if self.options.policy.protection_enabled() {
             self.alloc.make_writable()?;
             let alloc_ptr = &self.alloc as *const ProtectedAlloc;
             let data = &mut self.alloc.as_mut_slice()[..self.len];
@@ -253,7 +288,10 @@ mod tests {
     #[test]
     fn test_try_clone_fails_on_protected_memory() {
         let mut data = vec![42u8; 16];
-        let secret = ShroudedBytes::from_slice(&mut data).unwrap();
+        let secret = crate::ShroudBuilder::new()
+            .placement(crate::Placement::Dedicated)
+            .build_bytes(&mut data)
+            .unwrap();
 
         // expose_guarded() makes memory inaccessible when the guard drops
         {

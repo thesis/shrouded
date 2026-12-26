@@ -1,8 +1,9 @@
 //! Builder pattern for configuring shrouded types.
 
 use crate::error::Result;
-use crate::policy::Policy;
-use crate::types::{ShroudedArray, ShroudedBytes, ShroudedString};
+use crate::policy::{Options, Placement, Policy};
+use crate::types::{Shroud, ShroudedArray, ShroudedBytes, ShroudedString};
+use zeroize::Zeroize;
 
 /// A builder for creating shrouded types with custom configuration.
 ///
@@ -21,7 +22,7 @@ use crate::types::{ShroudedArray, ShroudedBytes, ShroudedString};
 /// ```
 #[derive(Debug, Clone)]
 pub struct ShroudBuilder {
-    policy: Policy,
+    options: Options,
 }
 
 impl Default for ShroudBuilder {
@@ -34,19 +35,35 @@ impl ShroudBuilder {
     /// Creates a new builder with default settings.
     pub fn new() -> Self {
         Self {
-            policy: Policy::default(),
+            options: Options::default(),
         }
     }
 
     /// Sets the memory protection policy.
     pub fn policy(mut self, policy: Policy) -> Self {
-        self.policy = policy;
+        self.options.policy = policy;
+        self
+    }
+
+    /// Sets where the value is kept.
+    ///
+    /// ```
+    /// use shrouded::{Expose, Placement, ShroudBuilder};
+    ///
+    /// let key = ShroudBuilder::new()
+    ///     .placement(Placement::Dedicated)
+    ///     .build_value([0x42u8; 32])
+    ///     .unwrap();
+    /// assert_eq!(key.expose()[0], 0x42);
+    /// ```
+    pub fn placement(mut self, placement: Placement) -> Self {
+        self.options.placement = placement;
         self
     }
 
     /// Builds a `ShroudedBytes` from a slice, zeroizing the source.
     pub fn build_bytes(self, source: &mut [u8]) -> Result<ShroudedBytes> {
-        ShroudedBytes::from_slice_with_policy(source, self.policy)
+        ShroudedBytes::from_slice_in(source, self.options)
     }
 
     /// Builds a `ShroudedBytes` of the given length, initialized with a closure.
@@ -54,27 +71,27 @@ impl ShroudBuilder {
     where
         F: FnOnce(&mut [u8]),
     {
-        ShroudedBytes::new_with_policy(len, self.policy, f)
+        ShroudedBytes::new_with_in(len, self.options, f)
     }
 
     /// Builds a `ShroudedString` from a String, consuming and zeroizing it.
     pub fn build_string(self, source: String) -> Result<ShroudedString> {
-        ShroudedString::new_with_policy(source, self.policy)
+        ShroudedString::new_in(source, self.options)
     }
 
     /// Builds a `ShroudedString` from a mutable string slice, zeroizing the source.
     pub fn build_string_from_str(self, source: &mut str) -> Result<ShroudedString> {
-        ShroudedString::from_str_mut_with_policy(source, self.policy)
+        ShroudedString::from_str_mut_in(source, self.options)
     }
 
     /// Builds a `ShroudedArray` of the given size, zero-initialized.
     pub fn build_array<const N: usize>(self) -> Result<ShroudedArray<N>> {
-        ShroudedArray::new_with_policy(self.policy)
+        ShroudedArray::new_in(self.options)
     }
 
     /// Builds a `ShroudedArray` from a fixed-size array, zeroizing the source.
     pub fn build_array_from<const N: usize>(self, source: [u8; N]) -> Result<ShroudedArray<N>> {
-        ShroudedArray::from_array_with_policy(source, self.policy)
+        ShroudedArray::from_array_in(source, self.options)
     }
 
     /// Builds a `ShroudedArray` initialized with a closure.
@@ -82,7 +99,17 @@ impl ShroudBuilder {
     where
         F: FnOnce(&mut [u8; N]),
     {
-        ShroudedArray::new_with_policy_and_init(self.policy, f)
+        ShroudedArray::new_with_in(self.options, f)
+    }
+    /// Builds a `ShroudedString` by copying from a string slice, which is left
+    /// as it is.
+    pub fn build_string_copy(self, source: &str) -> Result<ShroudedString> {
+        ShroudedString::from_str_in(source, self.options)
+    }
+
+    /// Builds a `Shroud<T>` from a value.
+    pub fn build_value<T: Zeroize>(self, value: T) -> Result<Shroud<T>> {
+        Shroud::new_in(value, self.options)
     }
 }
 

@@ -43,3 +43,41 @@ impl Policy {
         !matches!(self, Policy::Disabled)
     }
 }
+
+/// Where a value is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Placement {
+    /// In a page shared with other small values, if it fits in half a page,
+    /// and in pages of its own if not.
+    ///
+    /// The system limits how many pages a process can lock, so sharing lets
+    /// many more small values be locked. Two protections do not apply to a
+    /// value in a shared page: no guard page separates it from its
+    /// neighbours, and it stays readable after an
+    /// [`expose_guarded()`](crate::ExposeGuarded::expose_guarded) guard drops.
+    #[default]
+    Auto,
+
+    /// Always in pages of its own, between guard pages.
+    ///
+    /// Costs at least one whole page of the lock limit. Use it for a few
+    /// long-lived or high-value secrets. [`Policy::Disabled`] still means no
+    /// guard pages.
+    Dedicated,
+}
+
+/// How a value is protected and where it is kept.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Options {
+    pub policy: Policy,
+    pub placement: Placement,
+}
+
+impl From<Policy> for Options {
+    fn from(policy: Policy) -> Self {
+        Self {
+            policy,
+            placement: Placement::default(),
+        }
+    }
+}

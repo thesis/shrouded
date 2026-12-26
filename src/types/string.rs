@@ -2,10 +2,11 @@
 
 use crate::alloc::ProtectedAlloc;
 use crate::error::{Result, ShroudError};
-use crate::policy::Policy;
+use crate::policy::{Options, Policy};
 use crate::traits::{
     Expose, ExposeGuard, ExposeGuardMut, ExposeGuarded, ExposeGuardedMut, ExposeMut,
 };
+use crate::types::ShroudedBytes;
 use crate::Zeroize;
 use core::fmt;
 
@@ -31,7 +32,7 @@ use core::fmt;
 pub struct ShroudedString {
     alloc: ProtectedAlloc,
     len: usize,
-    policy: Policy,
+    options: Options,
 }
 
 impl ShroudedString {
@@ -47,9 +48,13 @@ impl ShroudedString {
     /// After copying to protected memory, the source `String` is zeroized with
     /// [`Zeroize`], which clears the full heap allocation including any spare
     /// capacity (not only the used length).
-    pub fn new_with_policy(mut source: String, policy: Policy) -> Result<Self> {
+    pub fn new_with_policy(source: String, policy: Policy) -> Result<Self> {
+        Self::new_in(source, policy.into())
+    }
+
+    pub(crate) fn new_in(mut source: String, options: Options) -> Result<Self> {
         let len = source.len();
-        let mut alloc = ProtectedAlloc::new(len, policy)?;
+        let mut alloc = ProtectedAlloc::new(len, options)?;
 
         // SAFETY: String's underlying bytes are valid for mutation.
         // Use write_and_zeroize_source to atomically copy and zeroize,
@@ -60,7 +65,11 @@ impl ShroudedString {
         }
         source.zeroize();
 
-        Ok(Self { alloc, len, policy })
+        Ok(Self {
+            alloc,
+            len,
+            options,
+        })
     }
 
     /// Creates a new `ShroudedString` from a mutable string slice, zeroizing the source.
@@ -70,8 +79,12 @@ impl ShroudedString {
 
     /// Creates a new `ShroudedString` from a mutable string slice with a specific policy.
     pub fn from_str_mut_with_policy(source: &mut str, policy: Policy) -> Result<Self> {
+        Self::from_str_mut_in(source, policy.into())
+    }
+
+    pub(crate) fn from_str_mut_in(source: &mut str, options: Options) -> Result<Self> {
         let len = source.len();
-        let mut alloc = ProtectedAlloc::new(len, policy)?;
+        let mut alloc = ProtectedAlloc::new(len, options)?;
 
         // SAFETY: Zeroizing the string is safe, all zeros is valid UTF-8.
         // Use write_and_zeroize_source to atomically copy and zeroize,
@@ -81,7 +94,11 @@ impl ShroudedString {
             alloc.write_and_zeroize_source(bytes)?;
         }
 
-        Ok(Self { alloc, len, policy })
+        Ok(Self {
+            alloc,
+            len,
+            options,
+        })
     }
 
     /// Creates a new `ShroudedString` by copying from an immutable string slice.
@@ -111,18 +128,51 @@ impl ShroudedString {
     /// The source cannot be zeroized since it's immutable. Use this when copying
     /// from memory you don't control.
     pub fn from_str_with_policy(source: &str, policy: Policy) -> Result<Self> {
+        Self::from_str_in(source, policy.into())
+    }
+
+    pub(crate) fn from_str_in(source: &str, options: Options) -> Result<Self> {
         let len = source.len();
-        let mut alloc = ProtectedAlloc::new(len, policy)?;
+        let mut alloc = ProtectedAlloc::new(len, options)?;
         alloc.as_mut_slice()[..len].copy_from_slice(source.as_bytes());
-        Ok(Self { alloc, len, policy })
+        Ok(Self {
+            alloc,
+            len,
+            options,
+        })
+    }
+
+    /// Turns a filled buffer into a string, without copying it.
+    ///
+    /// The string keeps the buffer's memory. If the bytes are not UTF-8, the
+    /// buffer is wiped and an error returned.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use shrouded::{Expose, ExposeMut, ShroudedBytes, ShroudedString};
+    ///
+    /// let mut buffer = ShroudedBytes::new_with(64, |_| {}).unwrap();
+    /// buffer.expose_mut()[..7].copy_from_slice(b"hunter2");
+    /// buffer.truncate(7);
+    /// let password = ShroudedString::from_utf8(buffer).unwrap();
+    /// assert_eq!(password.expose(), "hunter2");
+    /// ```
+    pub fn from_utf8(bytes: ShroudedBytes) -> Result<Self> {
+        core::str::from_utf8(&bytes.alloc.read()[..bytes.len])?;
+        Ok(Self {
+            alloc: bytes.alloc,
+            len: bytes.len,
+            options: bytes.options,
+        })
     }
 
     /// Creates an empty `ShroudedString`.
     pub fn empty() -> Result<Self> {
         Ok(Self {
-            alloc: ProtectedAlloc::new(0, Policy::default())?,
+            alloc: ProtectedAlloc::new(0, Options::default())?,
             len: 0,
-            policy: Policy::default(),
+            options: Options::default(),
         })
     }
 
@@ -149,14 +199,14 @@ impl ShroudedString {
         if self.alloc.is_protected() {
             return Err(crate::error::ShroudError::RegionLocked);
         }
-        let mut alloc = ProtectedAlloc::new(self.len, self.policy)?;
+        let mut alloc = ProtectedAlloc::new(self.len, self.options)?;
         alloc
             .as_mut_slice()
             .copy_from_slice(&self.alloc.read()[..self.len]);
         Ok(Self {
             alloc,
             len: self.len,
-            policy: self.policy,
+            options: self.options,
         })
     }
 
@@ -187,7 +237,7 @@ impl ExposeMut for ShroudedString {
 
 impl ExposeGuarded for ShroudedString {
     fn expose_guarded(&self) -> Result<ExposeGuard<'_, str>> {
-        if self.policy.protection_enabled() {
+        if self.options.policy.protection_enabled() {
             self.alloc.begin_read()?;
             let alloc_ref = &self.alloc;
             // SAFETY: We validated UTF-8 on construction
@@ -206,7 +256,7 @@ impl ExposeGuarded for ShroudedString {
 
 impl ExposeGuardedMut for ShroudedString {
     fn expose_guarded_mut(&mut self) -> Result<ExposeGuardMut<'_, str>> {
-        if self.policy.protection_enabled() {
+        if self.options.policy.protection_enabled() {
             self.alloc.make_writable()?;
             let alloc_ptr = &self.alloc as *const ProtectedAlloc;
             // SAFETY: We validated UTF-8 on construction
@@ -332,7 +382,10 @@ mod tests {
 
     #[test]
     fn test_try_clone_fails_on_protected_memory() {
-        let secret = ShroudedString::new("secret".to_string()).unwrap();
+        let secret = crate::ShroudBuilder::new()
+            .placement(crate::Placement::Dedicated)
+            .build_string_copy("secret")
+            .unwrap();
 
         // expose_guarded() makes memory inaccessible when the guard drops
         {

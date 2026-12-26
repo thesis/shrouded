@@ -65,6 +65,13 @@
 //!     .unwrap();
 //! ```
 //!
+//! ## Placement
+//!
+//! Small secrets share locked pages, because the system limits how many pages a
+//! process can lock. [`Placement::Dedicated`] gives a secret pages of its own,
+//! with guard pages around it and re-locking after
+//! [`expose_guarded()`](ExposeGuarded::expose_guarded).
+//!
 //! ## Features
 //!
 //! - `mlock` (default): Enable memory locking
@@ -77,7 +84,8 @@
 //! ## Security Considerations
 //!
 //! - Secrets are protected from being swapped to disk
-//! - Guard pages help detect buffer overflows
+//! - Guard pages help detect buffer overflows, except between small secrets
+//!   that share a page
 //! - Debug output shows `[REDACTED]` instead of secret data
 //! - No `Display` impl - must explicitly call `.expose()`
 //! - No `Clone` impl - must explicitly call `.try_clone()`
@@ -97,8 +105,8 @@ pub mod serde;
 // Re-export main types
 pub use builder::ShroudBuilder;
 pub use error::{Result, ShroudError};
-pub use policy::Policy;
-pub use sys::lock_failures;
+pub use policy::{Placement, Policy};
+pub use sys::{lock_failures, locked_bytes};
 pub use traits::{Expose, ExposeGuard, ExposeGuardMut, ExposeGuarded, ExposeGuardedMut, ExposeMut};
 pub use types::{Shroud, ShroudedArray, ShroudedBytes, ShroudedString};
 

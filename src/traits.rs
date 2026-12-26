@@ -157,6 +157,10 @@ pub trait ExposeMut: Expose {
 /// Guards on one value can overlap. The memory becomes inaccessible when the
 /// last one drops.
 ///
+/// Only a value with [`Placement::Dedicated`](crate::Placement::Dedicated), or
+/// one over half a page, becomes inaccessible. Smaller values share pages, and
+/// stay readable after a guard drops.
+///
 /// Mixing the two on one value gives up the re-locking: a reference from
 /// `expose()` may outlive a guard, so once it has been called the memory stays
 /// readable until the next `&mut` access.

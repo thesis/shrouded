@@ -1,10 +1,14 @@
 //! Platform-specific memory protection implementations.
 
 use crate::error::Result;
-use crate::policy::Policy;
+use crate::policy::Options;
+#[cfg(any(unix, windows))]
+use crate::policy::{Placement, Policy};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+#[cfg(any(unix, windows))]
+mod arena;
 #[cfg(any(unix, windows))]
 mod dedicated;
 #[cfg(not(any(unix, windows)))]
@@ -39,6 +43,25 @@ pub fn lock_failures() -> usize {
     LOCK_FAILURES.load(Ordering::Relaxed)
 }
 
+/// Bytes of memory this crate has locked and not unlocked.
+static LOCKED_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns how many bytes of locked memory protected values take up.
+///
+/// This is in whole pages, as the system counts them against
+/// `RLIMIT_MEMLOCK`. It includes one empty page kept ready for the next small
+/// value. In a forked child it still counts the parent's locks, which the
+/// child does not have.
+///
+/// ```
+/// let key = shrouded::ShroudedArray::<32>::new().unwrap();
+/// println!("{} bytes locked", shrouded::locked_bytes());
+/// ```
+#[must_use]
+pub fn locked_bytes() -> usize {
+    LOCKED_BYTES.load(Ordering::Relaxed)
+}
+
 /// Locks pages for a value under `policy`. Returns whether they are locked.
 /// A refusal is an error under [`Policy::Strict`] and counts as a lock failure
 /// otherwise.
@@ -48,7 +71,10 @@ fn lock_for(policy: Policy, ptr: *mut u8, len: usize) -> Result<bool> {
         return Ok(false);
     }
     match platform::lock(ptr, len) {
-        Ok(()) => Ok(true),
+        Ok(()) => {
+            LOCKED_BYTES.fetch_add(len, Ordering::Relaxed);
+            Ok(true)
+        }
         Err(e) if policy.is_strict() => Err(e),
         Err(_e) => {
             LOCK_FAILURES.fetch_add(1, Ordering::Relaxed);
@@ -63,24 +89,34 @@ fn lock_for(policy: Policy, ptr: *mut u8, len: usize) -> Result<bool> {
 #[cfg(any(unix, windows))]
 fn unlock(ptr: *mut u8, len: usize) {
     platform::unlock(ptr, len);
+    LOCKED_BYTES.fetch_sub(len, Ordering::Relaxed);
 }
 
 /// Allocates a zeroed, protected memory region.
 ///
 /// `alignment` must be a power of 2, no larger than a page.
-pub fn allocate_aligned(size: usize, alignment: usize, policy: Policy) -> Result<MemoryRegion> {
+pub fn allocate_aligned(size: usize, alignment: usize, options: Options) -> Result<MemoryRegion> {
     debug_assert!(alignment.is_power_of_two());
     let (ptr, backing) = if size == 0 {
         (core::ptr::NonNull::dangling().as_ptr(), Backing::Empty)
     } else {
         #[cfg(any(unix, windows))]
         {
-            let pages = dedicated::Dedicated::new(size, policy)?;
-            (pages.data(), Backing::Dedicated(pages))
+            let Options { policy, placement } = options;
+            let is_shared = placement == Placement::Auto
+                && policy.protection_enabled()
+                && arena::fits(size, alignment);
+            if is_shared {
+                let slot = arena::Slot::new(size, alignment, policy)?;
+                (slot.data(), Backing::Shared(slot))
+            } else {
+                let pages = dedicated::Dedicated::new(size, policy)?;
+                (pages.data(), Backing::Dedicated(pages))
+            }
         }
         #[cfg(not(any(unix, windows)))]
         {
-            let _ = policy;
+            let _ = options;
             let heap = fallback::Heap::new(size, alignment)?;
             (heap.data(), Backing::Heap(heap))
         }
@@ -110,11 +146,22 @@ enum Backing {
     Empty,
     #[cfg(any(unix, windows))]
     Dedicated(dedicated::Dedicated),
+    #[cfg(any(unix, windows))]
+    Shared(#[allow(dead_code)] arena::Slot),
     #[cfg(not(any(unix, windows)))]
     Heap(#[allow(dead_code)] fallback::Heap),
 }
 
 impl Backing {
+    /// Whether the value can be made inaccessible. Without pages of its own it
+    /// always stays readable and writable.
+    fn can_protect(&self) -> bool {
+        #[cfg(any(unix, windows))]
+        return matches!(self, Backing::Dedicated(_));
+        #[cfg(not(any(unix, windows)))]
+        return true;
+    }
+
     fn protect(&self, protection: Protection) -> Result<()> {
         match self {
             #[cfg(any(unix, windows))]
@@ -281,7 +328,7 @@ impl MemoryRegion {
     }
 
     fn set_protection(&self, state: &mut AccessState, protection: Protection) -> Result<()> {
-        if state.protection == protection {
+        if state.protection == protection || !self.backing.can_protect() {
             return Ok(());
         }
         self.backing.protect(protection)?;

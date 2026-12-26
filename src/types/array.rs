@@ -2,7 +2,7 @@
 
 use crate::alloc::ProtectedAlloc;
 use crate::error::Result;
-use crate::policy::Policy;
+use crate::policy::{Options, Policy};
 use crate::traits::{
     Expose, ExposeGuard, ExposeGuardMut, ExposeGuarded, ExposeGuardedMut, ExposeMut,
 };
@@ -30,7 +30,7 @@ use core::fmt;
 /// ```
 pub struct ShroudedArray<const N: usize> {
     alloc: ProtectedAlloc,
-    policy: Policy,
+    options: Options,
 }
 
 impl<const N: usize> ShroudedArray<N> {
@@ -41,8 +41,12 @@ impl<const N: usize> ShroudedArray<N> {
 
     /// Creates a new zero-initialized `ShroudedArray` with a specific policy.
     pub fn new_with_policy(policy: Policy) -> Result<Self> {
-        let alloc = ProtectedAlloc::new(N, policy)?;
-        Ok(Self { alloc, policy })
+        Self::new_in(policy.into())
+    }
+
+    pub(crate) fn new_in(options: Options) -> Result<Self> {
+        let alloc = ProtectedAlloc::new(N, options)?;
+        Ok(Self { alloc, options })
     }
 
     /// Creates a new `ShroudedArray` from a fixed-size array, zeroizing the source.
@@ -51,10 +55,14 @@ impl<const N: usize> ShroudedArray<N> {
     }
 
     /// Creates a new `ShroudedArray` from a fixed-size array with a specific policy.
-    pub fn from_array_with_policy(mut source: [u8; N], policy: Policy) -> Result<Self> {
-        let mut alloc = ProtectedAlloc::new(N, policy)?;
+    pub fn from_array_with_policy(source: [u8; N], policy: Policy) -> Result<Self> {
+        Self::from_array_in(source, policy.into())
+    }
+
+    pub(crate) fn from_array_in(mut source: [u8; N], options: Options) -> Result<Self> {
+        let mut alloc = ProtectedAlloc::new(N, options)?;
         alloc.write_and_zeroize_source(&mut source)?;
-        Ok(Self { alloc, policy })
+        Ok(Self { alloc, options })
     }
 
     /// Creates a new `ShroudedArray` initialized with a closure.
@@ -84,7 +92,14 @@ impl<const N: usize> ShroudedArray<N> {
     where
         F: FnOnce(&mut [u8; N]),
     {
-        let mut alloc = ProtectedAlloc::new(N, policy)?;
+        Self::new_with_in(policy.into(), f)
+    }
+
+    pub(crate) fn new_with_in<F>(options: Options, f: F) -> Result<Self>
+    where
+        F: FnOnce(&mut [u8; N]),
+    {
+        let mut alloc = ProtectedAlloc::new(N, options)?;
 
         // Get a reference to the buffer as an array
         let slice = alloc.as_mut_slice();
@@ -92,7 +107,7 @@ impl<const N: usize> ShroudedArray<N> {
         let array_ref: &mut [u8; N] = slice.try_into().expect("allocation size mismatch");
         f(array_ref);
 
-        Ok(Self { alloc, policy })
+        Ok(Self { alloc, options })
     }
 
     /// Returns the size of the array.
@@ -118,11 +133,11 @@ impl<const N: usize> ShroudedArray<N> {
         if self.alloc.is_protected() {
             return Err(crate::error::ShroudError::RegionLocked);
         }
-        let mut alloc = ProtectedAlloc::new(N, self.policy)?;
+        let mut alloc = ProtectedAlloc::new(N, self.options)?;
         alloc.as_mut_slice().copy_from_slice(&self.alloc.read());
         Ok(Self {
             alloc,
-            policy: self.policy,
+            options: self.options,
         })
     }
 }
@@ -153,7 +168,7 @@ impl<const N: usize> ExposeMut for ShroudedArray<N> {
 
 impl<const N: usize> ExposeGuarded for ShroudedArray<N> {
     fn expose_guarded(&self) -> Result<ExposeGuard<'_, [u8; N]>> {
-        if self.policy.protection_enabled() {
+        if self.options.policy.protection_enabled() {
             self.alloc.begin_read()?;
             let alloc_ref = &self.alloc;
             let array_ref: &[u8; N] = self
@@ -178,7 +193,7 @@ impl<const N: usize> ExposeGuarded for ShroudedArray<N> {
 
 impl<const N: usize> ExposeGuardedMut for ShroudedArray<N> {
     fn expose_guarded_mut(&mut self) -> Result<ExposeGuardMut<'_, [u8; N]>> {
-        if self.policy.protection_enabled() {
+        if self.options.policy.protection_enabled() {
             self.alloc.make_writable()?;
             let alloc_ptr = &self.alloc as *const ProtectedAlloc;
             let array_ref: &mut [u8; N] = self
@@ -272,7 +287,10 @@ mod tests {
 
     #[test]
     fn test_try_clone_fails_on_protected_memory() {
-        let arr: ShroudedArray<8> = ShroudedArray::new_with(|buf| buf.fill(0x42)).unwrap();
+        let arr: ShroudedArray<8> = crate::ShroudBuilder::new()
+            .placement(crate::Placement::Dedicated)
+            .build_array_with(|buf| buf.fill(0x42))
+            .unwrap();
 
         // expose_guarded() makes memory inaccessible when the guard drops
         {

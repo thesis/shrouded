@@ -4,7 +4,7 @@
 //! protected memory regions with automatic zeroization on drop.
 
 use crate::error::{Result, ShroudError};
-use crate::policy::Policy;
+use crate::policy::Options;
 use crate::sys::{self, MemoryRegion};
 
 /// A protected memory allocator managing a single memory region.
@@ -31,16 +31,16 @@ impl ProtectedAlloc {
     /// Creates a new protected allocation of the given size.
     ///
     /// The memory is allocated and protected according to the given policy.
-    pub fn new(size: usize, policy: Policy) -> Result<Self> {
-        Self::new_aligned(size, 1, policy)
+    pub fn new(size: usize, options: impl Into<Options>) -> Result<Self> {
+        Self::new_aligned(size, 1, options)
     }
 
     /// Creates a new protected allocation of the given size with the specified alignment.
     ///
     /// The memory is allocated and protected according to the given policy.
     /// The alignment must be a power of 2 and not exceed the system page size.
-    pub fn new_aligned(size: usize, alignment: usize, policy: Policy) -> Result<Self> {
-        let region = sys::allocate_aligned(size, alignment, policy)?;
+    pub fn new_aligned(size: usize, alignment: usize, options: impl Into<Options>) -> Result<Self> {
+        let region = sys::allocate_aligned(size, alignment, options.into())?;
         Ok(Self { region })
     }
 
@@ -205,6 +205,7 @@ pub(crate) fn zeroize_slice(data: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::policy::Policy;
 
     #[test]
     fn test_new_allocation() {

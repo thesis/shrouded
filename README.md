@@ -20,7 +20,8 @@ Types and utilities for storing secrets in protected memory that is:
 - **Locked to RAM** (`mlock`/`VirtualLock`) to prevent swapping to disk.
   - _Why?_ See the
     [KeePass password dump (2023)](https://github.com/vdohney/keepass-password-dumper).
-- **Guard-paged** to catch buffer overflows/underflows.
+- **Guard-paged** to catch buffer overflows/underflows. Small secrets share
+  pages by default, with guards around the group; see [placement](#placement).
   - _Why?_ See [Heartbleed (2014)](https://www.heartbleed.com/) and
     [Cloudbleed (2017)](https://blog.cloudflare.com/quantifying-the-impact-of-cloudbleed/)
 - **Excluded from core dumps** to avoid writes to disk.
@@ -79,6 +80,33 @@ let nonce: ShroudedArray<12> = ShroudedArray::new_with(|buf| {
 }).unwrap();
 ```
 
+### Placement
+
+The system limits how much memory a process can lock, and counts it in whole
+pages. Secrets of up to half a page therefore share locked pages: a 64 KiB limit
+holds 2,048 32-byte keys, rather than 16.
+
+|                                    | Shared (default for small secrets) | `Placement::Dedicated` |
+| ---------------------------------- | ---------------------------------- | ---------------------- |
+| Locked memory for a 32-byte key    | 32 bytes                           | one page               |
+| Swap and core dump protection      | yes                                | yes                    |
+| Wiped on drop                      | yes                                | yes                    |
+| Guard pages                        | around a group of pages            | around each secret     |
+| Re-locked after `expose_guarded()` | no                                 | yes                    |
+
+Give a few high-value or long-lived secrets pages of their own:
+
+```rust
+use shrouded::{Placement, ShroudBuilder};
+
+let key = ShroudBuilder::new()
+    .placement(Placement::Dedicated)
+    .build_bytes(&mut key_data)?;
+```
+
+`shrouded::locked_bytes()` returns how much memory is locked, and
+`shrouded::lock_failures()` how many secrets could not be.
+
 ## Threat model
 
 ### What this library aims to protect against
@@ -86,7 +114,8 @@ let nonce: ShroudedArray<12> = ShroudedArray::new_with(|buf| {
 - **Swap attacks**: Secrets locked to RAM cannot be swapped to disk
 - **Core dump leaks**: Secrets excluded from core dumps on Linux
 - **Buffer overflows**: Guard pages cause immediate crash on out-of-bounds
-  access
+  access. Between small secrets that share a page there is no guard page, unless
+  they use `Placement::Dedicated`
 - **Memory remnants**: Volatile zeroization prevents optimizer from eliding
   cleanup
 - **Accidental logging**: Debug output shows `[REDACTED]`
@@ -153,22 +182,22 @@ Migrating from another crate? See the [migration guide](docs/migration.md).
 
 ## Performance
 
-`shrouded` prioritizes security over performance. Each allocation uses `mmap`
-(not `malloc`) to obtain page-aligned memory for guard pages, making allocation
-significantly slower than a normal heap allocation. With guard pages enabled, a
-single-byte secret occupies at least 3 memory pages (~12KB on most systems).
+`shrouded` prioritizes security over performance. A secret over half a page, or
+with `Placement::Dedicated`, gets its own mapping: several system calls and at
+least 3 pages of address space. Smaller secrets share pages and seldom need a
+system call.
 
 This also affects `mlock` budgets. The kernel limits locked memory per process
 ([`RLIMIT_MEMLOCK`](https://www.rdocumentation.org/packages/RAppArmor/versions/0.8.3/topics/rlimit_memlock),
-often 64–256KB by default), and each secret locks at least one whole page. Guard
-pages are not locked, so they only count against the limit in a process that has
-called `mlockall(MCL_FUTURE)`. `expose_guarded()` adds two `mprotect` syscalls
-per access; `expose()` avoids this at the cost of keeping memory readable
-between accesses.
+often 64–256KB by default), in whole pages. Guard pages are not locked, so they
+only count against the limit in a process that has called
+`mlockall(MCL_FUTURE)`. On a dedicated secret, `expose_guarded()` adds two
+`mprotect` syscalls per access; `expose()` avoids this at the cost of keeping
+memory readable between accesses.
 
-We believe these costs are worthwhile in the typical case, handling a handful of
-API keys or passwords. If you're handling many secrets concurrently, though, or
-create them in a hot loop, the performance cost is real.
+After `fork` without `exec`, a child has its parent's secrets but not the locks.
+New secrets in the child are locked afresh. As with any lock, a child forked
+from a multithreaded process must not create or drop secrets before `exec`.
 
 ## Usage notes
 
@@ -203,17 +232,17 @@ Some behaviors may be surprising if you're used to standard Rust types:
    ```
 
    Use `expose()` for convenience; use `expose_guarded()` for maximum security
-   when you want memory inaccessible except during brief access windows. Guards
-   on one value can overlap: the memory is re-locked when the last one drops.
-   Calling `expose()` on a value stops guards from re-locking it until the next
-   `&mut` access, because that reference may still be in use.
+   when you want memory inaccessible except during brief access windows. That
+   needs `Placement::Dedicated`: a secret in a shared page stays readable.
+   Guards on one value can overlap: the memory is re-locked when the last one
+   drops. Calling `expose()` on a value stops guards from re-locking it until
+   the next `&mut` access, because that reference may still be in use.
 
 4. **Constant-time comparison**: `PartialEq` uses constant-time comparison to
    prevent timing attacks. Comparing two `ShroudedString` values is safe.
 
-5. **`try_clone()` allocates new protected memory**: Each clone gets its own
-   mlock'd region with guard pages. This is intentional for security but has
-   performance implications.
+5. **`try_clone()` allocates new protected memory**: A clone has the same
+   placement and policy as the original.
 
 6. **Source data is zeroized**: When creating a `ShroudedString` from a
    `String`, the original `String` is zeroized. The data now lives only in

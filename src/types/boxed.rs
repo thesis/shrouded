@@ -2,7 +2,7 @@
 
 use crate::alloc::ProtectedAlloc;
 use crate::error::{Result, ShroudError};
-use crate::policy::Policy;
+use crate::policy::{Options, Policy};
 use crate::traits::{
     Expose, ExposeGuard, ExposeGuardMut, ExposeGuarded, ExposeGuardedMut, ExposeMut,
 };
@@ -54,8 +54,7 @@ use zeroize::Zeroize;
 /// ```
 pub struct Shroud<T: Zeroize> {
     alloc: ProtectedAlloc,
-    #[allow(dead_code)]
-    policy: Policy,
+    options: Options,
     _marker: core::marker::PhantomData<T>,
 }
 
@@ -70,6 +69,10 @@ impl<T: Zeroize> Shroud<T> {
 
     /// Creates a new `Shroud<T>` with a specific policy.
     pub fn new_with_policy(value: T, policy: Policy) -> Result<Self> {
+        Self::new_in(value, policy.into())
+    }
+
+    pub(crate) fn new_in(value: T, options: Options) -> Result<Self> {
         let size = mem::size_of::<T>();
         let align = mem::align_of::<T>();
         if size == 0 {
@@ -78,7 +81,7 @@ impl<T: Zeroize> Shroud<T> {
             ));
         }
 
-        let mut alloc = ProtectedAlloc::new_aligned(size, align, policy)?;
+        let mut alloc = ProtectedAlloc::new_aligned(size, align, options)?;
 
         // Copy the value into protected memory
         // SAFETY: alloc is properly sized and aligned for T
@@ -89,7 +92,7 @@ impl<T: Zeroize> Shroud<T> {
 
         Ok(Self {
             alloc,
-            policy,
+            options,
             _marker: core::marker::PhantomData,
         })
     }
@@ -122,6 +125,13 @@ impl<T: Zeroize> Shroud<T> {
     where
         F: FnOnce() -> T,
     {
+        Self::new_with_in(policy.into(), f)
+    }
+
+    pub(crate) fn new_with_in<F>(options: Options, f: F) -> Result<Self>
+    where
+        F: FnOnce() -> T,
+    {
         let size = mem::size_of::<T>();
         let align = mem::align_of::<T>();
         if size == 0 {
@@ -130,7 +140,7 @@ impl<T: Zeroize> Shroud<T> {
             ));
         }
 
-        let mut alloc = ProtectedAlloc::new_aligned(size, align, policy)?;
+        let mut alloc = ProtectedAlloc::new_aligned(size, align, options)?;
 
         // Initialize the value directly in protected memory
         // This minimizes the time the value exists on the stack
@@ -142,7 +152,7 @@ impl<T: Zeroize> Shroud<T> {
 
         Ok(Self {
             alloc,
-            policy,
+            options,
             _marker: core::marker::PhantomData,
         })
     }
@@ -188,7 +198,7 @@ impl<T: Zeroize> ExposeMut for Shroud<T> {
 
 impl<T: Zeroize> ExposeGuarded for Shroud<T> {
     fn expose_guarded(&self) -> Result<ExposeGuard<'_, T>> {
-        if self.policy.protection_enabled() {
+        if self.options.policy.protection_enabled() {
             self.alloc.begin_read()?;
             let alloc_ref = &self.alloc;
             // SAFETY: The memory was properly initialized with a T value
@@ -207,7 +217,7 @@ impl<T: Zeroize> ExposeGuarded for Shroud<T> {
 
 impl<T: Zeroize> ExposeGuardedMut for Shroud<T> {
     fn expose_guarded_mut(&mut self) -> Result<ExposeGuardMut<'_, T>> {
-        if self.policy.protection_enabled() {
+        if self.options.policy.protection_enabled() {
             self.alloc.make_writable()?;
             let alloc_ptr = &self.alloc as *const ProtectedAlloc;
             // SAFETY: The memory was properly initialized with a T value

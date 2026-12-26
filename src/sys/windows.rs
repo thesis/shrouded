@@ -8,8 +8,8 @@ use crate::error::{Result, ShroudError};
 
 use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::System::Memory::{
-    VirtualAlloc, VirtualFree, VirtualLock, VirtualProtect, VirtualUnlock, MEM_COMMIT, MEM_RELEASE,
-    MEM_RESERVE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+    VirtualAlloc, VirtualFree, VirtualLock, VirtualProtect, VirtualUnlock, MEM_COMMIT,
+    MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
 };
 use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
 
@@ -87,4 +87,9 @@ pub fn unlock(ptr: *mut u8, len: usize) {
 /// Windows has no way to keep pages out of a crash dump.
 pub fn exclude_from_dumps(_ptr: *mut u8, _len: usize) -> Result<()> {
     Ok(())
+}
+/// Returns committed pages to the reserved state.
+pub fn decommit(ptr: *mut u8, len: usize) {
+    // SAFETY: The range belongs to the caller
+    unsafe { VirtualFree(ptr as *mut _, len, MEM_DECOMMIT) };
 }
