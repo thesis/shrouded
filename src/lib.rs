@@ -52,6 +52,9 @@
 //! - `Strict`: Require all protection to succeed, error on failure
 //! - `Disabled`: Skip protection (still zeroizes on drop)
 //!
+//! [`lock_failures`] counts the allocations `BestEffort` made that the
+//! system refused to lock.
+//!
 //! ```
 //! use shrouded::{ShroudBuilder, Policy};
 //!
@@ -95,6 +98,7 @@ pub mod serde;
 pub use builder::ShroudBuilder;
 pub use error::{Result, ShroudError};
 pub use policy::Policy;
+pub use sys::lock_failures;
 pub use traits::{Expose, ExposeGuard, ExposeGuardMut, ExposeGuarded, ExposeGuardedMut, ExposeMut};
 pub use types::{Shroud, ShroudedArray, ShroudedBytes, ShroudedString};
 
