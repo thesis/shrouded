@@ -119,7 +119,7 @@ impl<const N: usize> ShroudedArray<N> {
             return Err(crate::error::ShroudError::RegionLocked);
         }
         let mut alloc = ProtectedAlloc::new(N, self.policy)?;
-        alloc.as_mut_slice().copy_from_slice(self.alloc.as_slice());
+        alloc.as_mut_slice().copy_from_slice(&self.alloc.read());
         Ok(Self {
             alloc,
             policy: self.policy,
@@ -134,7 +134,7 @@ impl<const N: usize> Expose for ShroudedArray<N> {
     fn expose(&self) -> &[u8; N] {
         // SAFETY: We know the allocation is exactly N bytes
         self.alloc
-            .as_slice()
+            .expose()
             .try_into()
             .expect("allocation size mismatch")
     }
@@ -218,10 +218,7 @@ impl<const N: usize> fmt::Debug for ShroudedArray<N> {
 impl<const N: usize> PartialEq for ShroudedArray<N> {
     fn eq(&self, other: &Self) -> bool {
         use subtle::ConstantTimeEq;
-        self.expose()
-            .as_slice()
-            .ct_eq(other.expose().as_slice())
-            .into()
+        self.alloc.read().ct_eq(&other.alloc.read()).into()
     }
 }
 

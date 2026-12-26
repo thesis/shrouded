@@ -73,3 +73,62 @@ fn a_leaked_guard_leaves_the_value_writable() {
     secret.expose_mut().fill(3);
     assert_eq!(secret.expose(), [3; 4]);
 }
+
+fn is_locked(secret: &ShroudedString) -> bool {
+    matches!(secret.try_clone(), Err(ShroudError::RegionLocked))
+}
+
+#[test]
+fn a_plain_reference_outlives_a_guard() {
+    let string = ShroudedString::from_str("hunter2").unwrap();
+    let (text, bytes) = (string.expose(), string.as_bytes());
+    let array = ShroudedArray::<4>::new_with(|b| b.fill(1)).unwrap();
+    let exposed_array = array.expose();
+    let shroud = Shroud::new([2u8; 4]).unwrap();
+    let exposed_shroud = shroud.expose();
+
+    drop(string.expose_guarded().unwrap());
+    drop(array.expose_guarded().unwrap());
+    drop(shroud.expose_guarded().unwrap());
+
+    assert_eq!(text, "hunter2");
+    assert_eq!(bytes, b"hunter2");
+    assert_eq!(exposed_array, &[1; 4]);
+    assert_eq!(exposed_shroud, &[2; 4]);
+}
+
+#[test]
+fn guards_lock_again_after_exclusive_access() {
+    let mut secret = ShroudedString::from_str("hunter2").unwrap();
+    assert_eq!(secret.expose(), "hunter2");
+    drop(secret.expose_guarded().unwrap());
+    assert!(!is_locked(&secret));
+
+    drop(secret.expose_guarded_mut().unwrap());
+    assert!(is_locked(&secret));
+    drop(secret.expose_guarded().unwrap());
+    assert!(is_locked(&secret));
+}
+
+#[test]
+fn comparing_and_cloning_do_not_stop_guards_from_locking() {
+    let a = ShroudedString::from_str("hunter2").unwrap();
+    let b = a.try_clone().unwrap();
+    assert_eq!(a, b);
+    assert!(!is_locked(&a));
+
+    drop(a.expose_guarded().unwrap());
+    assert!(is_locked(&a));
+}
+
+#[test]
+fn locked_values_can_be_compared_and_stay_locked() {
+    let a = ShroudedString::from_str("hunter2").unwrap();
+    let b = a.try_clone().unwrap();
+    drop(a.expose_guarded().unwrap());
+
+    assert_eq!(a, b);
+    assert_eq!(a, a);
+    assert!(is_locked(&a));
+    assert!(!is_locked(&b));
+}

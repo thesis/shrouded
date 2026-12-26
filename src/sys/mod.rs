@@ -82,6 +82,12 @@ struct Access {
 struct AccessState {
     protection: Protection,
     readers: usize,
+    /// A guard has dropped, so the memory becomes inaccessible when nothing
+    /// reads it.
+    relock: bool,
+    /// A plain reference was handed out. It may still be in use, so the
+    /// memory stays readable until the next exclusive access.
+    is_exposed: bool,
 }
 
 impl Access {
@@ -91,6 +97,8 @@ impl Access {
             state: Mutex::new(AccessState {
                 protection: Protection::ReadWrite,
                 readers: 0,
+                relock: false,
+                is_exposed: false,
             }),
             is_protected: AtomicBool::new(false),
         }
@@ -173,29 +181,47 @@ impl MemoryRegion {
         Ok(())
     }
 
-    /// Ends a read. The last one to end makes the memory inaccessible.
-    pub fn end_read(&self) -> Result<()> {
+    /// Ends a read, asking with `relock` for the memory to become
+    /// inaccessible. That happens when the last read ends, unless a plain
+    /// reference may still be in use.
+    pub fn end_read(&self, relock: bool) -> Result<()> {
         let mut state = self.access.lock();
         state.readers = state.readers.saturating_sub(1);
-        if state.readers == 0 {
+        state.relock |= relock;
+        if state.readers == 0 && state.relock && !state.is_exposed {
             self.set_protection(&mut state, Protection::None)?;
         }
         Ok(())
     }
 
+    /// Keeps the memory readable for a plain reference, until the next
+    /// exclusive access. Returns false if the memory is inaccessible.
+    pub fn expose(&self) -> bool {
+        let mut state = self.access.lock();
+        if state.protection == Protection::None {
+            return false;
+        }
+        state.is_exposed = true;
+        true
+    }
+
     /// Makes the memory readable and writable.
     ///
-    /// The exclusive borrow means no read guard is alive, so a read still
-    /// counted belongs to a leaked guard and is forgotten.
+    /// The exclusive borrow means no guard or plain reference is alive, so
+    /// this forgets them.
     pub fn make_writable(&mut self) -> Result<()> {
         let mut state = self.access.lock();
         state.readers = 0;
+        state.relock = false;
+        state.is_exposed = false;
         self.set_protection(&mut state, Protection::ReadWrite)
     }
 
     /// Makes the memory inaccessible (PROT_NONE).
     pub fn make_inaccessible(&self) -> Result<()> {
-        self.set_protection(&mut self.access.lock(), Protection::None)
+        let mut state = self.access.lock();
+        state.relock = true;
+        self.set_protection(&mut state, Protection::None)
     }
 
     fn set_protection(&self, state: &mut AccessState, protection: Protection) -> Result<()> {

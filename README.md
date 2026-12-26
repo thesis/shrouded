@@ -204,6 +204,8 @@ Some behaviors may be surprising if you're used to standard Rust types:
    Use `expose()` for convenience; use `expose_guarded()` for maximum security
    when you want memory inaccessible except during brief access windows. Guards
    on one value can overlap: the memory is re-locked when the last one drops.
+   Calling `expose()` on a value stops guards from re-locking it until the next
+   `&mut` access, because that reference may still be in use.
 
 4. **Constant-time comparison**: `PartialEq` uses constant-time comparison to
    prevent timing attacks. Comparing two `ShroudedString` values is safe.
