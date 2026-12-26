@@ -159,9 +159,11 @@ single-byte secret occupies at least 3 memory pages (~12KB on most systems).
 
 This also affects `mlock` budgets. The kernel limits locked memory per process
 ([`RLIMIT_MEMLOCK`](https://www.rdocumentation.org/packages/RAppArmor/versions/0.8.3/topics/rlimit_memlock),
-often 64–256KB by default), and guard pages inflate each allocation's footprint.
-`expose_guarded()` adds two `mprotect` syscalls per access; `expose()` avoids
-this at the cost of keeping memory readable between accesses.
+often 64–256KB by default), and each secret locks at least one whole page. Guard
+pages are not locked, so they only count against the limit in a process that has
+called `mlockall(MCL_FUTURE)`. `expose_guarded()` adds two `mprotect` syscalls
+per access; `expose()` avoids this at the cost of keeping memory readable
+between accesses.
 
 We believe these costs are worthwhile in the typical case, handling a handful of
 API keys or passwords. If you're handling many secrets concurrently, though, or
@@ -200,7 +202,8 @@ Some behaviors may be surprising if you're used to standard Rust types:
    ```
 
    Use `expose()` for convenience; use `expose_guarded()` for maximum security
-   when you want memory inaccessible except during brief access windows.
+   when you want memory inaccessible except during brief access windows. Guards
+   on one value can overlap: the memory is re-locked when the last one drops.
 
 4. **Constant-time comparison**: `PartialEq` uses constant-time comparison to
    prevent timing attacks. Comparing two `ShroudedString` values is safe.

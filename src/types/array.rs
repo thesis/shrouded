@@ -154,7 +154,7 @@ impl<const N: usize> ExposeMut for ShroudedArray<N> {
 impl<const N: usize> ExposeGuarded for ShroudedArray<N> {
     fn expose_guarded(&self) -> Result<ExposeGuard<'_, [u8; N]>> {
         if self.policy.protection_enabled() {
-            self.alloc.make_readable()?;
+            self.alloc.begin_read()?;
             let alloc_ref = &self.alloc;
             let array_ref: &[u8; N] = self
                 .alloc
@@ -163,7 +163,7 @@ impl<const N: usize> ExposeGuarded for ShroudedArray<N> {
                 .expect("allocation size mismatch");
 
             Ok(ExposeGuard::new(array_ref, move || {
-                let _ = alloc_ref.make_inaccessible();
+                let _ = alloc_ref.end_read();
             }))
         } else {
             let array_ref: &[u8; N] = self

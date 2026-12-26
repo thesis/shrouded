@@ -147,12 +147,12 @@ impl ExposeMut for ShroudedBytes {
 impl ExposeGuarded for ShroudedBytes {
     fn expose_guarded(&self) -> Result<ExposeGuard<'_, [u8]>> {
         if self.policy.protection_enabled() {
-            self.alloc.make_readable()?;
+            self.alloc.begin_read()?;
             let alloc_ref = &self.alloc;
             let data = &self.alloc.as_slice()[..self.len];
 
             Ok(ExposeGuard::new(data, move || {
-                let _ = alloc_ref.make_inaccessible();
+                let _ = alloc_ref.end_read();
             }))
         } else {
             Ok(ExposeGuard::unguarded(&self.alloc.as_slice()[..self.len]))
