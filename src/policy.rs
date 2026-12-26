@@ -11,6 +11,7 @@ pub enum Policy {
     /// limits or platform restrictions). On Android, `RLIMIT_MEMLOCK` is
     /// typically 64 KB, so mlock will fail once that budget is exhausted.
     /// In debug builds, a diagnostic is printed when mlock fails.
+    /// [`lock_failures`](crate::lock_failures) counts these.
     #[default]
     BestEffort,
 

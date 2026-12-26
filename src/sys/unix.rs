@@ -134,6 +134,7 @@ pub fn allocate_aligned(size: usize, alignment: usize, policy: Policy) -> Result
                 std::io::Error::last_os_error()
             )));
         } else {
+            super::count_lock_failure();
             #[cfg(debug_assertions)]
             {
                 eprintln!(
