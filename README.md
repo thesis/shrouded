@@ -124,8 +124,9 @@ let nonce: ShroudedArray<12> = ShroudedArray::new_with(|buf| {
 **Android notes:** Android uses the Linux kernel, so all primitives work. The
 main constraint is `RLIMIT_MEMLOCK`, which is typically 64 KB on stock devices.
 `mlock` will succeed for small secrets (keys, passwords) but fail once the limit
-is reached. The `BestEffort` policy handles this gracefully, only reporting when
-`mlock` fails in debug builds. Notably on Android, because
+is reached. The `BestEffort` policy handles this gracefully: it prints a message
+in debug builds, and `shrouded::lock_failures()` returns how many allocations
+stayed unlocked. Notably on Android, because
 [`mlock` prevents paging to swap](https://man7.org/linux/man-pages/man2/mlock.2.html)
 and Android's compressed RAM
 ([zRAM](https://docs.kernel.org/admin-guide/blockdev/zram.html)) is implemented
