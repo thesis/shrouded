@@ -2,7 +2,7 @@
 
 use crate::error::Result;
 use crate::policy::Policy;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 mod fallback;
@@ -10,6 +10,37 @@ mod fallback;
 mod unix;
 #[cfg(windows)]
 mod windows;
+
+/// How many allocations the system refused to lock and the policy let through.
+static LOCK_FAILURES: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns how many protected allocations this process has made that the
+/// system refused to lock into RAM.
+///
+/// Under [`Policy::BestEffort`] such an allocation succeeds, and its secret
+/// can be written to swap. The usual cause is a low `RLIMIT_MEMLOCK`. The
+/// count only grows: an allocation still counts after it is dropped.
+/// [`Policy::Strict`] returns an error for each and [`Policy::Disabled`] asks
+/// for no lock, so neither counts here. Nor does a platform with no memory
+/// lock, or a build without the `mlock` feature.
+///
+/// ```
+/// let before = shrouded::lock_failures();
+/// let key = shrouded::ShroudedString::new("hunter2".to_string()).unwrap();
+/// if shrouded::lock_failures() > before {
+///     eprintln!("this key can be swapped to disk");
+/// }
+/// ```
+#[must_use]
+pub fn lock_failures() -> usize {
+    LOCK_FAILURES.load(Ordering::Relaxed)
+}
+
+/// Counts an allocation that stays unlocked.
+#[cfg(any(unix, windows))]
+fn count_lock_failure() {
+    LOCK_FAILURES.fetch_add(1, Ordering::Relaxed);
+}
 
 /// Page size for the current platform.
 #[allow(dead_code)]

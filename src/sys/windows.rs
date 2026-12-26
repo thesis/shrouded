@@ -136,6 +136,7 @@ pub fn allocate_aligned(size: usize, alignment: usize, policy: Policy) -> Result
                 unsafe { GetLastError() }
             )));
         } else {
+            super::count_lock_failure();
             false
         }
     } else {
