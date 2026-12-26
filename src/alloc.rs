@@ -67,7 +67,7 @@ impl ProtectedAlloc {
     /// Returns the data as a byte slice.
     ///
     /// # Panics
-    /// Panics if the memory is protected. Call `make_readable()` first.
+    /// Panics if the memory is protected. Call `begin_read()` first.
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
         assert!(
@@ -84,27 +84,33 @@ impl ProtectedAlloc {
     /// Panics if the memory is protected. Call `make_writable()` first.
     #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        // A leaked read guard leaves the memory readable but not writable.
+        let is_writable = !self.region.is_protected() && self.region.make_writable().is_ok();
         assert!(
-            !self.region.is_protected(),
+            is_writable,
             "cannot write protected memory - use expose_guarded_mut() for safe access"
         );
-        // SAFETY: We've verified the memory is not protected
+        // SAFETY: We've verified the memory is writable
         unsafe { self.region.as_mut_slice() }
     }
 
-    /// Makes the memory region readable.
-    #[allow(dead_code)]
-    pub fn make_readable(&self) -> Result<()> {
-        self.region.make_readable()
+    /// Makes the memory readable until the matching `end_read`. Reads can
+    /// overlap.
+    pub fn begin_read(&self) -> Result<()> {
+        self.region.begin_read()
+    }
+
+    /// Ends a read. The last one to end makes the memory inaccessible.
+    pub fn end_read(&self) -> Result<()> {
+        self.region.end_read()
     }
 
     /// Makes the memory region readable and writable.
-    pub fn make_writable(&self) -> Result<()> {
+    pub fn make_writable(&mut self) -> Result<()> {
         self.region.make_writable()
     }
 
     /// Makes the memory region inaccessible (PROT_NONE).
-    #[allow(dead_code)]
     pub fn make_inaccessible(&self) -> Result<()> {
         self.region.make_inaccessible()
     }

@@ -188,13 +188,13 @@ impl ExposeMut for ShroudedString {
 impl ExposeGuarded for ShroudedString {
     fn expose_guarded(&self) -> Result<ExposeGuard<'_, str>> {
         if self.policy.protection_enabled() {
-            self.alloc.make_readable()?;
+            self.alloc.begin_read()?;
             let alloc_ref = &self.alloc;
             // SAFETY: We validated UTF-8 on construction
             let s = unsafe { core::str::from_utf8_unchecked(&self.alloc.as_slice()[..self.len]) };
 
             Ok(ExposeGuard::new(s, move || {
-                let _ = alloc_ref.make_inaccessible();
+                let _ = alloc_ref.end_read();
             }))
         } else {
             // SAFETY: We validated UTF-8 on construction

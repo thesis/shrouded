@@ -3,6 +3,7 @@
 use crate::error::Result;
 use crate::policy::Policy;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 mod fallback;
 #[cfg(unix)]
@@ -97,9 +98,39 @@ pub struct MemoryRegion {
     /// Whether guard pages are present.
     #[allow(dead_code)]
     has_guard_pages: bool,
-    /// Whether memory is currently set to PROT_NONE (inaccessible).
-    /// Uses AtomicBool for thread-safe interior mutability.
+    /// The current page protection and who depends on it.
+    access: Access,
+}
+
+/// The page protection of a region, and how many read guards depend on it.
+struct Access {
+    state: Mutex<AccessState>,
+    /// Whether the pages are PROT_NONE. Written with `state` locked, and
+    /// readable without it.
     is_protected: AtomicBool,
+}
+
+struct AccessState {
+    protection: Protection,
+    readers: usize,
+}
+
+impl Access {
+    /// The access of a fresh allocation: readable, writable and unguarded.
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(AccessState {
+                protection: Protection::ReadWrite,
+                readers: 0,
+            }),
+            is_protected: AtomicBool::new(false),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, AccessState> {
+        // Nothing panics while holding the lock.
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 // SAFETY: MemoryRegion manages its own memory and synchronization.
@@ -156,56 +187,72 @@ impl MemoryRegion {
     /// Returns whether the memory is currently set to PROT_NONE.
     #[inline]
     pub fn is_protected(&self) -> bool {
-        self.is_protected.load(Ordering::Acquire)
+        self.access.is_protected.load(Ordering::Acquire)
     }
 
-    /// Makes the memory region readable (PROT_READ).
-    #[allow(dead_code)]
-    pub fn make_readable(&self) -> Result<()> {
-        if !self.is_protected.load(Ordering::Acquire) {
-            return Ok(());
+    /// Makes the memory readable until the matching [`end_read`].
+    ///
+    /// Any number of reads can overlap.
+    ///
+    /// [`end_read`]: Self::end_read
+    pub fn begin_read(&self) -> Result<()> {
+        let mut state = self.access.lock();
+        if state.protection == Protection::None {
+            self.set_protection(&mut state, Protection::Read)?;
         }
-        platform_impl::protect(self.ptr, self.len, Protection::Read)?;
-        self.is_protected.store(false, Ordering::Release);
+        state.readers = state.readers.saturating_add(1);
         Ok(())
     }
 
-    /// Makes the memory region readable and writable (PROT_READ | PROT_WRITE).
-    pub fn make_writable(&self) -> Result<()> {
-        if !self.is_protected.load(Ordering::Acquire) {
-            return Ok(());
+    /// Ends a read. The last one to end makes the memory inaccessible.
+    pub fn end_read(&self) -> Result<()> {
+        let mut state = self.access.lock();
+        state.readers = state.readers.saturating_sub(1);
+        if state.readers == 0 {
+            self.set_protection(&mut state, Protection::None)?;
         }
-        platform_impl::protect(self.ptr, self.len, Protection::ReadWrite)?;
-        self.is_protected.store(false, Ordering::Release);
         Ok(())
     }
 
-    /// Makes the memory region inaccessible (PROT_NONE).
+    /// Makes the memory readable and writable.
+    ///
+    /// The exclusive borrow means no read guard is alive, so a read still
+    /// counted belongs to a leaked guard and is forgotten.
+    pub fn make_writable(&mut self) -> Result<()> {
+        let mut state = self.access.lock();
+        state.readers = 0;
+        self.set_protection(&mut state, Protection::ReadWrite)
+    }
+
+    /// Makes the memory inaccessible (PROT_NONE).
     pub fn make_inaccessible(&self) -> Result<()> {
-        if self.is_protected.load(Ordering::Acquire) {
+        self.set_protection(&mut self.access.lock(), Protection::None)
+    }
+
+    fn set_protection(&self, state: &mut AccessState, protection: Protection) -> Result<()> {
+        if state.protection == protection {
             return Ok(());
         }
-        platform_impl::protect(self.ptr, self.len, Protection::None)?;
-        self.is_protected.store(true, Ordering::Release);
+        platform_impl::protect(self.ptr, self.len, protection)?;
+        state.protection = protection;
+        self.access
+            .is_protected
+            .store(protection == Protection::None, Ordering::Release);
         Ok(())
     }
 
     /// Zeroizes the memory contents using volatile writes.
-    fn zeroize(&self) {
+    fn zeroize(&mut self) {
         if self.len == 0 {
             return;
         }
 
-        // Temporarily make memory writable if protected
-        let was_protected = self.is_protected.load(Ordering::Acquire);
-        if was_protected {
-            if let Err(_e) = self.make_writable() {
-                // Failed to unprotect memory for zeroization.
-                // This is a security concern but we can't do much about it.
-                #[cfg(debug_assertions)]
-                eprintln!("shrouded: WARNING - failed to unprotect memory for zeroization");
-                return;
-            }
+        if self.make_writable().is_err() {
+            // Failed to unprotect memory for zeroization.
+            // This is a security concern but we can't do much about it.
+            #[cfg(debug_assertions)]
+            eprintln!("shrouded: WARNING - failed to unprotect memory for zeroization");
+            return;
         }
 
         // Use volatile writes to prevent optimizer from eliding the zeroization
@@ -217,11 +264,6 @@ impl MemoryRegion {
         }
         // Memory barrier to ensure the writes complete
         core::sync::atomic::compiler_fence(Ordering::SeqCst);
-
-        // Restore protection if it was set
-        if was_protected {
-            let _ = self.make_inaccessible();
-        }
     }
 }
 

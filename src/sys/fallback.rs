@@ -41,7 +41,7 @@ pub fn allocate_aligned(size: usize, alignment: usize, _policy: Policy) -> Resul
             alloc_align: alignment,
             is_locked: false,
             has_guard_pages: false,
-            is_protected: core::sync::atomic::AtomicBool::new(false),
+            access: super::Access::new(),
         });
     }
 
@@ -76,7 +76,7 @@ pub fn allocate_aligned(size: usize, alignment: usize, _policy: Policy) -> Resul
         alloc_align: align,
         is_locked: false,
         has_guard_pages: false,
-        is_protected: core::sync::atomic::AtomicBool::new(false),
+        access: super::Access::new(),
     })
 }
 

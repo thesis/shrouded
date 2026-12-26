@@ -189,13 +189,13 @@ impl<T: Zeroize> ExposeMut for Shroud<T> {
 impl<T: Zeroize> ExposeGuarded for Shroud<T> {
     fn expose_guarded(&self) -> Result<ExposeGuard<'_, T>> {
         if self.policy.protection_enabled() {
-            self.alloc.make_readable()?;
+            self.alloc.begin_read()?;
             let alloc_ref = &self.alloc;
             // SAFETY: The memory was properly initialized with a T value
             let value_ref = unsafe { &*(self.alloc.as_slice().as_ptr() as *const T) };
 
             Ok(ExposeGuard::new(value_ref, move || {
-                let _ = alloc_ref.make_inaccessible();
+                let _ = alloc_ref.end_read();
             }))
         } else {
             // SAFETY: The memory was properly initialized with a T value
@@ -229,6 +229,10 @@ impl<T: Zeroize> ExposeGuardedMut for Shroud<T> {
 
 impl<T: Zeroize> Drop for Shroud<T> {
     fn drop(&mut self) {
+        // Guarded access leaves the memory inaccessible.
+        if self.alloc.make_writable().is_err() {
+            return;
+        }
         // Call Zeroize on the value before the ProtectedAlloc zeroizes the raw bytes
         // SAFETY: The memory contains a valid T value
         unsafe {

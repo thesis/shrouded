@@ -150,7 +150,12 @@ pub trait ExposeMut: Expose {
 ///
 /// - Use `expose()` when you need quick access and acceptable security
 /// - Use `expose_guarded()` when you want memory to be inaccessible except
-///   during the brief access window (defense against memory inspection attacks)
+///   during the brief access window. This stops stray reads from inside the
+///   process. It does not stop another process that can read this one's
+///   memory, such as a debugger.
+///
+/// Guards on one value can overlap. The memory becomes inaccessible when the
+/// last one drops.
 pub trait ExposeGuarded: Expose {
     /// Exposes the protected data with a guard that re-locks on drop.
     ///
