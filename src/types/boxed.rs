@@ -243,11 +243,13 @@ impl<T: Zeroize> Drop for Shroud<T> {
         if self.alloc.make_writable().is_err() {
             return;
         }
-        // Call Zeroize on the value before the ProtectedAlloc zeroizes the raw bytes
-        // SAFETY: The memory contains a valid T value
+        // Wipe the value, then drop it to free anything it owns. The
+        // ProtectedAlloc wipes the raw bytes after this.
+        // SAFETY: The memory contains a valid T value, which is not used again
         unsafe {
             let ptr = self.alloc.as_mut_slice().as_mut_ptr() as *mut T;
             (*ptr).zeroize();
+            core::ptr::drop_in_place(ptr);
         }
     }
 }
