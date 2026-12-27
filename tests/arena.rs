@@ -107,3 +107,12 @@ fn alignment_is_kept() {
         assert_eq!(b.expose().0, [3; 3]);
     }
 }
+
+#[test]
+fn an_alignment_over_a_page_is_an_error() {
+    #[derive(zeroize::Zeroize)]
+    #[repr(align(131072))]
+    struct Huge([u8; 3]);
+
+    assert!(Shroud::new(Huge([1; 3])).is_err());
+}

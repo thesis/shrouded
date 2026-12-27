@@ -57,6 +57,13 @@ fn many_small_values_fit_a_small_limit() {
     assert!(key(Policy::Strict).is_err());
     drop((refill, unlocked));
 
+    // The arena gives up its empty page when a large value needs the room.
+    let whole_limit = ShroudBuilder::new()
+        .policy(Policy::Strict)
+        .build_bytes_with(LIMIT, |_| {});
+    assert!(whole_limit.is_ok());
+    drop(whole_limit);
+
     // Values with pages of their own use the limit up at once.
     let dedicated: Vec<shrouded::Result<ShroudedBytes>> = (0..LIMIT / 32)
         .map(|_| {

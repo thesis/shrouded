@@ -105,3 +105,15 @@ pub fn decommit(ptr: *mut u8, len: usize) {
     unsafe { libc::madvise(ptr as *mut libc::c_void, len, libc::MADV_DONTNEED) };
     let _ = protect(ptr, len, Protection::None);
 }
+
+/// Has the system call these around every fork: the first just before it, and
+/// then one in each process.
+pub fn on_fork(before: extern "C" fn(), in_parent: extern "C" fn(), in_child: extern "C" fn()) {
+    type Handler = Option<extern "C" fn()>;
+    extern "C" {
+        fn pthread_atfork(before: Handler, parent: Handler, child: Handler) -> libc::c_int;
+    }
+    // SAFETY: The handlers are functions, so they are always valid to call. A
+    // failure only leaves forks unhandled.
+    unsafe { pthread_atfork(Some(before), Some(in_parent), Some(in_child)) };
+}

@@ -1,6 +1,6 @@
 //! A mapping of its own for one value, with a guard page at each end.
 
-use super::platform;
+use super::{platform, Locking};
 use crate::error::{Result, ShroudError};
 use crate::policy::Policy;
 
@@ -44,7 +44,14 @@ impl Dedicated {
         platform::commit(pages.data, data_len)?;
 
         if policy.protection_enabled() {
-            pages.is_locked = super::lock_for(policy, pages.data, data_len)?;
+            let mut locking = super::lock_for(policy, pages.data, data_len);
+            let is_refused = matches!(locking, Err(_) | Ok(Locking::Refused(_)));
+            if is_refused && super::arena::release_spare() {
+                locking = super::lock_for(policy, pages.data, data_len);
+            }
+            let locking = locking?;
+            locking.report();
+            pages.is_locked = matches!(locking, Locking::Locked);
         }
         let excluded = platform::exclude_from_dumps(pages.data, data_len);
         if policy.is_strict() {

@@ -93,3 +93,6 @@ pub fn decommit(ptr: *mut u8, len: usize) {
     // SAFETY: The range belongs to the caller
     unsafe { VirtualFree(ptr as *mut _, len, MEM_DECOMMIT) };
 }
+
+/// Windows has no fork.
+pub fn on_fork(_before: extern "C" fn(), _parent: extern "C" fn(), _child: extern "C" fn()) {}

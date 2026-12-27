@@ -17,9 +17,10 @@
 //! value. For the same reason a value here cannot be made inaccessible on its
 //! own.
 
-use super::platform;
+use super::{platform, Locking};
 use crate::error::{Result, ShroudError};
 use crate::policy::Policy;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -31,12 +32,42 @@ const CHUNK_PAGES: usize = 16;
 const GRANULE: usize = 16;
 
 static ARENA: Mutex<Arena> = Mutex::new(Arena {
-    pid: 0,
+    is_fork_handled: false,
+    owner: None,
     chunks: BTreeMap::new(),
 });
 
 fn arena() -> MutexGuard<'static, Arena> {
     ARENA.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+thread_local! {
+    /// The arena's lock while this thread forks.
+    static HELD_FOR_FORK: Cell<Option<MutexGuard<'static, Arena>>> = const { Cell::new(None) };
+}
+
+/// Takes the lock before a fork. Otherwise another thread could hold it, and
+/// in the child nothing would ever release it.
+extern "C" fn before_fork() {
+    let guard = arena();
+    // Fails only while the thread ends. The fork then goes without the lock.
+    let _ = HELD_FOR_FORK.try_with(|held| held.set(Some(guard)));
+}
+
+extern "C" fn after_fork_in_parent() {
+    let _ = HELD_FOR_FORK.try_with(Cell::take);
+}
+
+extern "C" fn after_fork_in_child() {
+    if let Ok(Some(mut arena)) = HELD_FOR_FORK.try_with(Cell::take) {
+        arena.owner = None;
+    }
+}
+
+/// Gives up the empty page kept for the next value. Returns whether there was
+/// one.
+pub fn release_spare() -> bool {
+    arena().release_spare()
 }
 
 /// Whether a value should share a page. A larger one would leave little room
@@ -55,8 +86,11 @@ pub struct Slot {
 impl Slot {
     /// Finds zeroed room for a value that [`fits`].
     pub fn new(size: usize, alignment: usize, policy: Policy) -> Result<Self> {
-        let ptr = arena().allocate(size, alignment, policy)?;
-        Ok(Self { ptr, size })
+        let (ptr, locking) = arena().allocate(size, alignment, policy)?;
+        // The arena is unlocked again by now.
+        let slot = Self { ptr, size };
+        locking.report();
+        Ok(slot)
     }
 
     pub fn data(&self) -> *mut u8 {
@@ -71,8 +105,9 @@ impl Drop for Slot {
 }
 
 struct Arena {
-    /// The process that owns the chunks' locks.
-    pid: u32,
+    is_fork_handled: bool,
+    /// The process that locked the pages. Unknown in a new child.
+    owner: Option<u32>,
     /// By the address of their first page.
     chunks: BTreeMap<usize, Chunk>,
 }
@@ -84,7 +119,16 @@ struct PageId {
 }
 
 impl Arena {
-    fn allocate(&mut self, size: usize, alignment: usize, policy: Policy) -> Result<*mut u8> {
+    fn allocate(
+        &mut self,
+        size: usize,
+        alignment: usize,
+        policy: Policy,
+    ) -> Result<(*mut u8, Locking)> {
+        if !self.is_fork_handled {
+            self.is_fork_handled = true;
+            platform::on_fork(before_fork, after_fork_in_parent, after_fork_in_child);
+        }
         self.notice_fork();
         let run = Run {
             granules: size.div_ceil(GRANULE),
@@ -92,19 +136,19 @@ impl Arena {
         };
 
         if let Some(ptr) = self.take_from(PageState::Locked, run, policy) {
-            return Ok(ptr);
+            return Ok((ptr, Locking::Locked));
         }
         // Some of the lock limit may be free again.
         if let Some((id, start)) = self.find(PageState::Unlocked, run, policy) {
             if let Some(chunk) = self.chunks.get_mut(&id.chunk) {
-                chunk.lock(id.index, policy)?;
-                return Ok(chunk.take(id.index, start, run));
+                let locking = chunk.lock(id.index, policy)?;
+                return Ok((chunk.take(id.index, start, run), locking));
             }
         }
-        let id = self.add_page(policy)?;
+        let (id, locking) = self.add_page(policy)?;
         self.chunks
             .get_mut(&id.chunk)
-            .map(|chunk| chunk.take(id.index, 0, run))
+            .map(|chunk| (chunk.take(id.index, 0, run), locking))
             .ok_or_else(|| ShroudError::AllocationFailed("arena chunk missing".to_string()))
     }
 
@@ -133,7 +177,7 @@ impl Arena {
     }
 
     /// Commits another page, in a new chunk if every other is full.
-    fn add_page(&mut self, policy: Policy) -> Result<PageId> {
+    fn add_page(&mut self, policy: Policy) -> Result<(PageId, Locking)> {
         let reserved = self.usable_chunks(policy).find_map(|(&chunk, c)| {
             let index = c
                 .pages
@@ -153,13 +197,20 @@ impl Arena {
                 }
             }
         };
-        if let Some(chunk) = self.chunks.get_mut(&id.chunk) {
-            chunk.commit(id.index, policy)?;
+        let Some(chunk) = self.chunks.get_mut(&id.chunk) else {
+            return Err(ShroudError::AllocationFailed(
+                "arena chunk missing".to_string(),
+            ));
+        };
+        let locking = chunk.commit(id.index, policy);
+        if locking.is_err() {
+            self.remove_if_unused(id.chunk);
         }
-        Ok(id)
+        Ok((id, locking?))
     }
 
     fn free(&mut self, ptr: *mut u8, size: usize) {
+        self.notice_fork();
         let address = ptr as usize;
         let Some((&key, chunk)) = self.chunks.range_mut(..=address).next_back() else {
             return;
@@ -191,22 +242,54 @@ impl Arena {
             return;
         }
         chunk.decommit(index);
-        if chunk.pages.iter().all(|p| p.state == PageState::Reserved) {
+        self.remove_if_unused(key);
+    }
+
+    fn remove_if_unused(&mut self, key: usize) {
+        let is_unused = |c: &Chunk| c.pages.iter().all(|p| p.state == PageState::Reserved);
+        if self.chunks.get(&key).is_some_and(is_unused) {
             self.chunks.remove(&key);
         }
+    }
+
+    fn release_spare(&mut self) -> bool {
+        self.notice_fork();
+        let spare = self.chunks.iter().find_map(|(&key, chunk)| {
+            let mut pages = chunk.pages.iter();
+            let index = pages.position(|p| p.used == 0 && p.state == PageState::Locked)?;
+            Some((key, index))
+        });
+        let Some((key, index)) = spare else {
+            return false;
+        };
+        if let Some(chunk) = self.chunks.get_mut(&key) {
+            chunk.decommit(index);
+        }
+        self.remove_if_unused(key);
+        true
     }
 
     /// Stops using the chunks this process inherited, if it was forked. A
     /// child gets the memory but not the locks. Values already there keep
     /// working.
     fn notice_fork(&mut self) {
-        let pid = std::process::id();
-        if self.pid != pid {
-            self.pid = pid;
-            for chunk in self.chunks.values_mut() {
-                chunk.is_inherited = true;
-            }
+        // The fork handler clears `owner`. The id also catches a child made
+        // without running the handlers.
+        let pid = Some(std::process::id());
+        if self.owner == pid {
+            return;
         }
+        self.owner = pid;
+        self.chunks.retain(|_, chunk| {
+            chunk.is_inherited = true;
+            for index in 0..chunk.pages.len() {
+                let page = &chunk.pages[index];
+                if page.used == 0 && page.state != PageState::Reserved {
+                    chunk.decommit(index);
+                }
+            }
+            chunk.pages.iter().any(|p| p.used > 0)
+        });
     }
 }
 
@@ -266,25 +349,25 @@ impl Chunk {
         unsafe { self.data.add(index * self.page_size) }
     }
 
-    fn commit(&mut self, index: usize, policy: Policy) -> Result<()> {
+    fn commit(&mut self, index: usize, policy: Policy) -> Result<Locking> {
         platform::commit(self.page_ptr(index), self.page_size)?;
         self.pages[index].state = PageState::Unlocked;
-        let locked = self.lock(index, policy);
-        if locked.is_err() {
+        let locking = self.lock(index, policy);
+        if locking.is_err() {
             self.decommit(index);
         }
-        locked
+        locking
     }
 
     /// Tries to lock a committed page. Only an error under a strict policy.
-    fn lock(&mut self, index: usize, policy: Policy) -> Result<()> {
-        // Without the feature nothing is locked, and nothing should be retried.
-        let is_done = !cfg!(feature = "mlock")
-            || super::lock_for(policy, self.page_ptr(index), self.page_size)?;
-        if is_done {
+    fn lock(&mut self, index: usize, policy: Policy) -> Result<Locking> {
+        let locking = super::lock_for(policy, self.page_ptr(index), self.page_size)?;
+        // With the feature off nothing gets locked, and there is no point in
+        // trying again.
+        if !matches!(locking, Locking::Refused(_)) {
             self.pages[index].state = PageState::Locked;
         }
-        Ok(())
+        Ok(locking)
     }
 
     fn decommit(&mut self, index: usize) {

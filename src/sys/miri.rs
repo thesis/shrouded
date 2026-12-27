@@ -67,3 +67,5 @@ pub fn unlock(_ptr: *mut u8, _len: usize) {}
 pub fn exclude_from_dumps(_ptr: *mut u8, _len: usize) -> Result<()> {
     Ok(())
 }
+
+pub fn on_fork(_before: extern "C" fn(), _parent: extern "C" fn(), _child: extern "C" fn()) {}

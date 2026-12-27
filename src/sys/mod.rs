@@ -1,6 +1,8 @@
 //! Platform-specific memory protection implementations.
 
 use crate::error::Result;
+#[cfg(any(unix, windows))]
+use crate::error::ShroudError;
 use crate::policy::Options;
 #[cfg(any(unix, windows))]
 use crate::policy::{Placement, Policy};
@@ -63,25 +65,49 @@ pub fn locked_bytes() -> usize {
     LOCKED_BYTES.load(Ordering::Relaxed)
 }
 
-/// Locks pages for a value under `policy`. Returns whether they are locked.
-/// A refusal is an error under [`Policy::Strict`] and counts as a lock failure
-/// otherwise.
+/// What came of locking pages for a value.
 #[cfg(any(unix, windows))]
-fn lock_for(policy: Policy, ptr: *mut u8, len: usize) -> Result<bool> {
+enum Locking {
+    Locked,
+    /// The system refused and the policy lets that through.
+    Refused(ShroudError),
+    /// The `mlock` feature is off.
+    Off,
+}
+
+#[cfg(any(unix, windows))]
+impl Locking {
+    /// Counts a refusal and, in debug builds, prints it. Call this without
+    /// holding the arena's lock: another thread may hold stderr's lock while
+    /// it waits for the arena.
+    fn report(&self) {
+        if let Locking::Refused(_e) = self {
+            LOCK_FAILURES.fetch_add(1, Ordering::Relaxed);
+            #[cfg(debug_assertions)]
+            eprintln!("shrouded: {_e}, continuing without memory locking");
+        }
+    }
+}
+
+/// Locks pages for a value. A refusal is an error under [`Policy::Strict`].
+#[cfg(any(unix, windows))]
+fn lock_for(policy: Policy, ptr: *mut u8, len: usize) -> Result<Locking> {
     if !cfg!(feature = "mlock") {
-        return Ok(false);
+        return Ok(Locking::Off);
     }
     match platform::lock(ptr, len) {
         Ok(()) => {
             LOCKED_BYTES.fetch_add(len, Ordering::Relaxed);
-            Ok(true)
+            Ok(Locking::Locked)
         }
-        Err(e) if policy.is_strict() => Err(e),
-        Err(_e) => {
-            LOCK_FAILURES.fetch_add(1, Ordering::Relaxed);
-            #[cfg(debug_assertions)]
-            eprintln!("shrouded: {_e}, continuing without memory locking");
-            Ok(false)
+        Err(e) => {
+            // Linux can report a failure and still count the pages as locked.
+            platform::unlock(ptr, len);
+            if policy.is_strict() {
+                Err(e)
+            } else {
+                Ok(Locking::Refused(e))
+            }
         }
     }
 }
@@ -95,7 +121,7 @@ fn unlock(ptr: *mut u8, len: usize) {
 
 /// Allocates a zeroed, protected memory region.
 ///
-/// `alignment` must be a power of 2, no larger than a page.
+/// `alignment` must be a power of 2. One larger than a page is an error.
 pub fn allocate_aligned(size: usize, alignment: usize, options: Options) -> Result<MemoryRegion> {
     debug_assert!(alignment.is_power_of_two());
     let (ptr, backing) = if size == 0 {
@@ -103,12 +129,25 @@ pub fn allocate_aligned(size: usize, alignment: usize, options: Options) -> Resu
     } else {
         #[cfg(any(unix, windows))]
         {
+            if alignment > platform::page_size() {
+                return Err(ShroudError::AllocationFailed(format!(
+                    "alignment of {alignment} is larger than a page"
+                )));
+            }
             let Options { policy, placement } = options;
             let is_shared = placement == Placement::Auto
                 && policy.protection_enabled()
                 && arena::fits(size, alignment);
-            if is_shared {
-                let slot = arena::Slot::new(size, alignment, policy)?;
+            let slot = if is_shared {
+                match arena::Slot::new(size, alignment, policy) {
+                    // There may still be room for less than a whole chunk.
+                    Err(ShroudError::AllocationFailed(_)) => None,
+                    slot => Some(slot?),
+                }
+            } else {
+                None
+            };
+            if let Some(slot) = slot {
                 (slot.data(), Backing::Shared(slot))
             } else {
                 let pages = dedicated::Dedicated::new(size, policy)?;
