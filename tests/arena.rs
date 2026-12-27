@@ -109,10 +109,18 @@ fn alignment_is_kept() {
 }
 
 #[test]
-fn an_alignment_over_a_page_is_an_error() {
+fn a_large_alignment_is_kept_or_refused() {
+    // More than a page on most systems. Much more overflows the test's stack.
     #[derive(zeroize::Zeroize)]
-    #[repr(align(131072))]
-    struct Huge([u8; 3]);
+    #[repr(align(32768))]
+    struct Large([u8; 3]);
 
-    assert!(Shroud::new(Huge([1; 3])).is_err());
+    let kept: Vec<_> = (0..4)
+        .map_while(|_| Shroud::new(Large([1; 3])).ok())
+        .collect();
+    for value in &kept {
+        assert_eq!(value.expose() as *const _ as usize % 32768, 0);
+    }
+    #[cfg(target_arch = "x86_64")]
+    assert!(kept.is_empty(), "pages are 4 KiB here");
 }
