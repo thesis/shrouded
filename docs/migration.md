@@ -22,6 +22,8 @@ again to get its own page.
 An `expose()` reference can now outlive a guard on the same value: the memory
 stays accessible until the next exclusive access.
 
+A `Shroud<T>` whose `T` is aligned to more than a page is now an error.
+
 ## From secrecy
 
 ### Concept mapping
