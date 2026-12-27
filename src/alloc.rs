@@ -217,6 +217,18 @@ mod tests {
     use super::*;
     use crate::policy::Policy;
 
+    // Asks for the alignment directly. A value aligned this far can overflow
+    // the stack of a test on macOS and Windows.
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn test_alignment_over_a_page_is_an_error() {
+        for size in [3, 5000] {
+            for policy in [Policy::BestEffort, Policy::Strict, Policy::Disabled] {
+                assert!(ProtectedAlloc::new_aligned(size, 1 << 20, policy).is_err());
+            }
+        }
+    }
+
     #[test]
     fn test_new_allocation() {
         let alloc = ProtectedAlloc::new(100, Policy::BestEffort).unwrap();
