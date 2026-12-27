@@ -460,7 +460,7 @@ dependencies = [
 
 [[package]]
 name = "shrouded"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "digest",
  "hex",
