@@ -194,20 +194,10 @@ impl<const N: usize> ExposeGuarded for ShroudedArray<N> {
 impl<const N: usize> ExposeGuardedMut for ShroudedArray<N> {
     fn expose_guarded_mut(&mut self) -> Result<ExposeGuardMut<'_, [u8; N]>> {
         if self.options.policy.protection_enabled() {
-            self.alloc.make_writable()?;
-            let alloc_ptr = &self.alloc as *const ProtectedAlloc;
-            let array_ref: &mut [u8; N] = self
-                .alloc
-                .as_mut_slice()
-                .try_into()
-                .expect("allocation size mismatch");
+            let (data, relock) = self.alloc.write_guarded()?;
+            let array_ref: &mut [u8; N] = data.try_into().expect("allocation size mismatch");
 
-            Ok(ExposeGuardMut::new(array_ref, move || {
-                // SAFETY: The guard holds a mutable borrow of self, so alloc is still alive
-                unsafe {
-                    let _ = (*alloc_ptr).make_inaccessible();
-                }
-            }))
+            Ok(ExposeGuardMut::new(array_ref, relock))
         } else {
             let array_ref: &mut [u8; N] = self
                 .alloc

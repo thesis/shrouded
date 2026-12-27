@@ -198,16 +198,9 @@ impl ExposeGuarded for ShroudedBytes {
 impl ExposeGuardedMut for ShroudedBytes {
     fn expose_guarded_mut(&mut self) -> Result<ExposeGuardMut<'_, [u8]>> {
         if self.options.policy.protection_enabled() {
-            self.alloc.make_writable()?;
-            let alloc_ptr = &self.alloc as *const ProtectedAlloc;
-            let data = &mut self.alloc.as_mut_slice()[..self.len];
+            let (data, relock) = self.alloc.write_guarded()?;
 
-            Ok(ExposeGuardMut::new(data, move || {
-                // SAFETY: The guard holds a mutable borrow of self, so alloc is still alive
-                unsafe {
-                    let _ = (*alloc_ptr).make_inaccessible();
-                }
-            }))
+            Ok(ExposeGuardMut::new(&mut data[..self.len], relock))
         } else {
             Ok(ExposeGuardMut::unguarded(
                 &mut self.alloc.as_mut_slice()[..self.len],
@@ -243,6 +236,13 @@ impl Eq for ShroudedBytes {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_truncate_wipes_the_rest() {
+        let mut secret = ShroudedBytes::new_with(8, |b| b.fill(7)).unwrap();
+        secret.truncate(3);
+        assert_eq!(*secret.alloc.read(), [7, 7, 7, 0, 0, 0, 0, 0]);
+    }
 
     #[test]
     fn test_from_slice() {

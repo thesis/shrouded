@@ -138,9 +138,19 @@ impl ProtectedAlloc {
         self.region.make_writable()
     }
 
-    /// Makes the memory region inaccessible (PROT_NONE).
-    pub fn make_inaccessible(&self) -> Result<()> {
-        self.region.make_inaccessible()
+    /// Returns the data for a mutable guard, and what the guard must call when
+    /// it drops to make the memory inaccessible again.
+    pub fn write_guarded(&mut self) -> Result<(&mut [u8], impl FnOnce() + '_)> {
+        self.region.make_writable()?;
+        let region = &self.region;
+        // SAFETY: The memory is writable, and lies outside `region`. The
+        // exclusive borrow of `self` keeps every other reference to it away
+        // for as long as this one lives.
+        let data =
+            unsafe { core::slice::from_raw_parts_mut(region.as_ptr().cast_mut(), region.len()) };
+        Ok((data, move || {
+            let _ = region.make_inaccessible();
+        }))
     }
 
     /// Writes data from a source slice, zeroizing the source afterward.

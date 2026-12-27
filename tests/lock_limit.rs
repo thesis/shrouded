@@ -1,6 +1,10 @@
 //! Many small values under a small lock limit. In a process of its own: the
 //! test sets the process's limit.
-#![cfg(all(any(target_os = "linux", target_os = "android"), feature = "mlock"))]
+#![cfg(all(
+    not(miri),
+    any(target_os = "linux", target_os = "android"),
+    feature = "mlock"
+))]
 
 use shrouded::{lock_failures, Placement, Policy, ShroudBuilder, ShroudedArray, ShroudedBytes};
 

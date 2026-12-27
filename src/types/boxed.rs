@@ -218,17 +218,11 @@ impl<T: Zeroize> ExposeGuarded for Shroud<T> {
 impl<T: Zeroize> ExposeGuardedMut for Shroud<T> {
     fn expose_guarded_mut(&mut self) -> Result<ExposeGuardMut<'_, T>> {
         if self.options.policy.protection_enabled() {
-            self.alloc.make_writable()?;
-            let alloc_ptr = &self.alloc as *const ProtectedAlloc;
+            let (data, relock) = self.alloc.write_guarded()?;
             // SAFETY: The memory was properly initialized with a T value
-            let value_ref = unsafe { &mut *(self.alloc.as_mut_slice().as_mut_ptr() as *mut T) };
+            let value_ref = unsafe { &mut *(data.as_mut_ptr() as *mut T) };
 
-            Ok(ExposeGuardMut::new(value_ref, move || {
-                // SAFETY: The guard holds a mutable borrow of self, so alloc is still alive
-                unsafe {
-                    let _ = (*alloc_ptr).make_inaccessible();
-                }
-            }))
+            Ok(ExposeGuardMut::new(value_ref, relock))
         } else {
             // SAFETY: The memory was properly initialized with a T value
             let value_ref = unsafe { &mut *(self.alloc.as_mut_slice().as_mut_ptr() as *mut T) };

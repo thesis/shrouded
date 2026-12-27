@@ -1,6 +1,6 @@
 //! Turning a filled buffer into a string.
 
-use shrouded::{Expose, ExposeMut, ShroudError, ShroudedBytes, ShroudedString};
+use shrouded::{Expose, ShroudError, ShroudedBytes, ShroudedString};
 
 #[test]
 fn a_buffer_becomes_a_string_in_place() {
@@ -14,14 +14,9 @@ fn a_buffer_becomes_a_string_in_place() {
 }
 
 #[test]
-fn truncating_wipes_the_rest() {
+fn a_shortened_buffer_stays_short() {
     let mut buffer = ShroudedBytes::new_with(8, |b| b.fill(7)).unwrap();
-    let start = buffer.expose_mut().as_mut_ptr();
     buffer.truncate(3);
-    // SAFETY: The value keeps all 8 of its bytes.
-    let all = unsafe { std::slice::from_raw_parts(start, 8) };
-    assert_eq!(all, [7, 7, 7, 0, 0, 0, 0, 0]);
-
     buffer.truncate(5);
     assert_eq!(buffer.expose(), [7; 3]);
     let clone = buffer.try_clone().unwrap();

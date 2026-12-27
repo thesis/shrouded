@@ -3,6 +3,8 @@
 use proptest::prelude::*;
 use shrouded::{Expose, ExposeMut, Shroud, ShroudedBytes};
 
+const MAX_SIZE: usize = if cfg!(miri) { 5_000 } else { 20_000 };
+
 #[derive(Debug, Clone)]
 enum Step {
     Add(usize, u8),
@@ -12,17 +14,22 @@ enum Step {
 
 fn steps() -> impl Strategy<Value = Vec<Step>> {
     // Sizes on both sides of half a page.
-    let size = prop_oneof![8 => 1..200usize, 1 => 1_900..2_200usize, 1 => 4_000..20_000usize];
+    let size = prop_oneof![8 => 1..200usize, 1 => 1_900..2_200usize, 1 => 4_000..MAX_SIZE];
     let step = prop_oneof![
         3 => (size, 1..=255u8).prop_map(|(size, byte)| Step::Add(size, byte)),
         1 => (any::<usize>(), 1..=255u8).prop_map(|(i, byte)| Step::Fill(i, byte)),
         2 => any::<usize>().prop_map(Step::Remove),
     ];
-    proptest::collection::vec(step, 1..150)
+    proptest::collection::vec(step, 1..if cfg!(miri) { 30 } else { 150 })
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(64))]
+    #![proptest_config(ProptestConfig {
+        // Miri is a few hundred times slower.
+        cases: if cfg!(miri) { 4 } else { 64 },
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
 
     #[test]
     fn values_keep_their_contents(steps in steps()) {
@@ -62,7 +69,7 @@ fn threads_can_allocate_at_once() {
         for thread in 1..=8u8 {
             s.spawn(move || {
                 let mut kept = Vec::new();
-                for round in 0..500usize {
+                for round in 0..if cfg!(miri) { 30 } else { 500usize } {
                     let size = 1 + (round * 37) % 300;
                     kept.push(ShroudedBytes::new_with(size, |b| b.fill(thread)).unwrap());
                     if round % 3 == 0 {

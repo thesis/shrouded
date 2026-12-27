@@ -257,19 +257,11 @@ impl ExposeGuarded for ShroudedString {
 impl ExposeGuardedMut for ShroudedString {
     fn expose_guarded_mut(&mut self) -> Result<ExposeGuardMut<'_, str>> {
         if self.options.policy.protection_enabled() {
-            self.alloc.make_writable()?;
-            let alloc_ptr = &self.alloc as *const ProtectedAlloc;
+            let (data, relock) = self.alloc.write_guarded()?;
             // SAFETY: We validated UTF-8 on construction
-            let s = unsafe {
-                core::str::from_utf8_unchecked_mut(&mut self.alloc.as_mut_slice()[..self.len])
-            };
+            let s = unsafe { core::str::from_utf8_unchecked_mut(&mut data[..self.len]) };
 
-            Ok(ExposeGuardMut::new(s, move || {
-                // SAFETY: The guard holds a mutable borrow of self, so alloc is still alive
-                unsafe {
-                    let _ = (*alloc_ptr).make_inaccessible();
-                }
-            }))
+            Ok(ExposeGuardMut::new(s, relock))
         } else {
             // SAFETY: We validated UTF-8 on construction
             let s = unsafe {

@@ -1,6 +1,11 @@
 //! What the arena does with its pages. One test, in a process of its own, so
 //! no other allocation moves things around.
-#![cfg(all(target_os = "linux", feature = "mlock", feature = "guard-pages"))]
+#![cfg(all(
+    not(miri),
+    target_os = "linux",
+    feature = "mlock",
+    feature = "guard-pages"
+))]
 
 use shrouded::{locked_bytes, Expose, Policy, ShroudBuilder, ShroudedBytes};
 

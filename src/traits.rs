@@ -101,7 +101,7 @@ impl<T: ?Sized> Drop for ExposeGuardMut<'_, T> {
 /// The `expose()` method returns a direct reference without calling `mprotect()`.
 /// This is intentional: by default, protected memory is allocated with read/write
 /// permissions (PROT_READ | PROT_WRITE). The memory is always accessible unless
-/// you explicitly call `make_inaccessible()` or use `expose_guarded()`.
+/// you use `expose_guarded()`.
 ///
 /// This design provides ergonomic access for common cases where you just need
 /// to read the secret value. For maximum security with automatic re-locking,

@@ -13,8 +13,9 @@ mod arena;
 mod dedicated;
 #[cfg(not(any(unix, windows)))]
 mod fallback;
-#[cfg_attr(unix, path = "unix.rs")]
-#[cfg_attr(windows, path = "windows.rs")]
+#[cfg_attr(miri, path = "miri.rs")]
+#[cfg_attr(all(unix, not(miri)), path = "unix.rs")]
+#[cfg_attr(all(windows, not(miri)), path = "windows.rs")]
 #[cfg(any(unix, windows))]
 mod platform;
 
