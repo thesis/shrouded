@@ -1,5 +1,27 @@
 # Migrating to shrouded
 
+## From shrouded 0.2
+
+Secrets of up to half a page now share locked pages. No code has to change, but
+**`expose_guarded()` no longer makes these secrets inaccessible when the guard
+drops**, and there is no guard page right next to them. If you rely on either,
+ask for a page per secret:
+
+```rust
+use shrouded::{Placement, ShroudBuilder};
+
+let password = ShroudBuilder::new()
+    .placement(Placement::Dedicated)
+    .build_string(password)?;
+```
+
+A clone keeps the placement of the original. `new`, `from_slice`, `new_with` and
+`Deserialize` all use the default, so a deserialized password needs building
+again to get its own page.
+
+An `expose()` reference can now outlive a guard on the same value: the memory
+stays accessible until the next exclusive access.
+
 ## From secrecy
 
 ### Concept mapping

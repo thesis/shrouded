@@ -86,15 +86,26 @@ The system limits how much memory a process can lock, and counts it in whole
 pages. Secrets of up to half a page therefore share locked pages: a 64 KiB limit
 holds 2,048 32-byte keys, rather than 16.
 
-|                                    | Shared (default for small secrets) | `Placement::Dedicated` |
-| ---------------------------------- | ---------------------------------- | ---------------------- |
-| Locked memory for a 32-byte key    | 32 bytes                           | one page               |
-| Swap and core dump protection      | yes                                | yes                    |
-| Wiped on drop                      | yes                                | yes                    |
-| Guard pages                        | around a group of pages            | around each secret     |
-| Re-locked after `expose_guarded()` | no                                 | yes                    |
+|                                               | Shared (default for small secrets) | `Placement::Dedicated` |
+| --------------------------------------------- | ---------------------------------- | ---------------------- |
+| Locked memory for a 32-byte key               | 32 bytes                           | one page               |
+| Swap and core dump protection                 | yes                                | yes                    |
+| Wiped on drop                                 | yes                                | yes                    |
+| Guard pages                                   | around a group of pages            | around each secret     |
+| Inaccessible between `expose_guarded()` calls | no                                 | yes                    |
 
-Give a few high-value or long-lived secrets pages of their own:
+In a shared page, a memory bug in `unsafe` code or a C library can reach
+further:
+
+- Running past the end of one secret can read or overwrite another.
+- `expose_guarded()` does not make the secret inaccessible when its guard drops,
+  so a stray read can find it at any time.
+- Using a secret after it is freed may not crash. It reads zeros, or a newer
+  secret in the same place.
+
+Safe Rust cannot cause any of these. `Placement::Dedicated` protects against the
+first two, and makes the third crash unless the address has been reused. Use it
+for a few high-value or long-lived secrets, and for those you pass to C:
 
 ```rust
 use shrouded::{Placement, ShroudBuilder};
