@@ -81,17 +81,39 @@ impl ProtectedAlloc {
     /// Returns the data as a mutable byte slice.
     ///
     /// # Panics
-    /// Panics if the memory is protected. Call `make_writable()` first.
+    /// Panics if the memory is protected. Use `write_guarded()` then.
     #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.as_mut_ptr();
+        // SAFETY: `as_mut_ptr` made the memory writable
+        unsafe { self.region.as_mut_slice() }
+    }
+
+    /// Returns a pointer to the data, for reading and writing.
+    ///
+    /// # Panics
+    /// Panics if the memory is protected.
+    #[inline]
+    pub fn as_mut_ptr(&mut self) -> *mut u8 {
         // A leaked read guard leaves the memory readable but not writable.
         let is_writable = !self.region.is_protected() && self.region.make_writable().is_ok();
         assert!(
             is_writable,
             "cannot write protected memory - use expose_guarded_mut() for safe access"
         );
-        // SAFETY: We've verified the memory is writable
-        unsafe { self.region.as_mut_slice() }
+        self.region.as_ptr()
+    }
+
+    /// Returns a pointer to the data without checking that it is readable.
+    #[inline]
+    pub fn as_ptr(&self) -> *mut u8 {
+        self.region.as_ptr()
+    }
+
+    /// Keeps the memory writable while guards read it, for a value that can
+    /// change behind a shared reference.
+    pub fn allow_writes_while_reading(&mut self) {
+        self.region.allow_writes_while_reading();
     }
 
     /// Makes the memory readable until the matching `end_read`. Reads can
@@ -103,8 +125,8 @@ impl ProtectedAlloc {
     /// Ends a guard's read. The last read to end makes the memory
     /// inaccessible, unless `expose` was called since the last exclusive
     /// access.
-    pub fn end_read(&self) -> Result<()> {
-        self.region.end_read(true)
+    pub fn end_read(&self) {
+        self.region.end_read(true);
     }
 
     /// Reads the data for a moment, whether or not it is protected, and
@@ -124,13 +146,21 @@ impl ProtectedAlloc {
     /// Panics if the memory is protected.
     #[inline]
     pub fn expose(&self) -> &[u8] {
+        self.expose_ptr();
+        // SAFETY: The memory is readable, and stays so until it is borrowed
+        // exclusively
+        unsafe { self.region.as_slice() }
+    }
+
+    /// Like [`expose`](Self::expose), but returns a pointer, which is also
+    /// valid for writes while nothing else reads the memory.
+    #[inline]
+    pub fn expose_ptr(&self) -> *mut u8 {
         assert!(
             self.region.expose(),
             "cannot read protected memory - use expose_guarded() for safe access"
         );
-        // SAFETY: The memory is readable, and stays so until it is borrowed
-        // exclusively
-        unsafe { self.region.as_slice() }
+        self.region.as_ptr()
     }
 
     /// Makes the memory region readable and writable.
@@ -138,9 +168,15 @@ impl ProtectedAlloc {
         self.region.make_writable()
     }
 
-    /// Makes the memory region inaccessible (PROT_NONE).
-    pub fn make_inaccessible(&self) -> Result<()> {
-        self.region.make_inaccessible()
+    /// Returns the data for a mutable guard, and what the guard must call when
+    /// it drops to make the memory inaccessible again.
+    ///
+    /// The pointer is valid for reads and writes for as long as `self` stays
+    /// borrowed, and nothing else uses the memory in that time.
+    pub fn write_guarded(&mut self) -> Result<(*mut u8, impl FnOnce() + '_)> {
+        self.region.begin_write()?;
+        let region = &self.region;
+        Ok((region.as_ptr(), move || region.end_write()))
     }
 
     /// Writes data from a source slice, zeroizing the source afterward.
@@ -184,7 +220,7 @@ impl core::ops::Deref for Read<'_> {
 
 impl Drop for Read<'_> {
     fn drop(&mut self) {
-        let _ = self.0.region.end_read(false);
+        self.0.region.end_read(false);
     }
 }
 
@@ -205,6 +241,18 @@ pub(crate) fn zeroize_slice(data: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Asks for the alignment directly. A value aligned this far can overflow
+    // the stack of a test on macOS and Windows.
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn test_alignment_over_a_page_is_an_error() {
+        for size in [3, 5000] {
+            for policy in [Policy::BestEffort, Policy::Strict, Policy::Disabled] {
+                assert!(ProtectedAlloc::new_aligned(size, 1 << 20, policy).is_err());
+            }
+        }
+    }
 
     #[test]
     fn test_new_allocation() {

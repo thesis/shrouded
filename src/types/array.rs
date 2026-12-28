@@ -1,6 +1,6 @@
 //! Fixed-size protected array.
 
-use crate::alloc::ProtectedAlloc;
+use crate::alloc::{zeroize_slice, ProtectedAlloc};
 use crate::error::Result;
 use crate::policy::Policy;
 use crate::traits::{
@@ -45,16 +45,21 @@ impl<const N: usize> ShroudedArray<N> {
         Ok(Self { alloc, policy })
     }
 
-    /// Creates a new `ShroudedArray` from a fixed-size array, zeroizing the source.
+    /// Creates a new `ShroudedArray` from a fixed-size array.
+    ///
+    /// This wipes the copy it is given, even if it fails. It cannot wipe the
+    /// caller's: an array is `Copy`, so passing it here leaves the original in
+    /// place. Wipe that yourself, or use [`new_with`](Self::new_with) to write
+    /// the secret straight into protected memory.
     pub fn from_array(source: [u8; N]) -> Result<Self> {
         Self::from_array_with_policy(source, Policy::default())
     }
 
     /// Creates a new `ShroudedArray` from a fixed-size array with a specific policy.
     pub fn from_array_with_policy(mut source: [u8; N], policy: Policy) -> Result<Self> {
-        let mut alloc = ProtectedAlloc::new(N, policy)?;
-        alloc.write_and_zeroize_source(&mut source)?;
-        Ok(Self { alloc, policy })
+        let result = Self::new_with_policy_and_init(policy, |b| b.copy_from_slice(&source));
+        zeroize_slice(&mut source);
+        result
     }
 
     /// Creates a new `ShroudedArray` initialized with a closure.
@@ -163,7 +168,7 @@ impl<const N: usize> ExposeGuarded for ShroudedArray<N> {
                 .expect("allocation size mismatch");
 
             Ok(ExposeGuard::new(array_ref, move || {
-                let _ = alloc_ref.end_read();
+                alloc_ref.end_read();
             }))
         } else {
             let array_ref: &[u8; N] = self
@@ -179,20 +184,12 @@ impl<const N: usize> ExposeGuarded for ShroudedArray<N> {
 impl<const N: usize> ExposeGuardedMut for ShroudedArray<N> {
     fn expose_guarded_mut(&mut self) -> Result<ExposeGuardMut<'_, [u8; N]>> {
         if self.policy.protection_enabled() {
-            self.alloc.make_writable()?;
-            let alloc_ptr = &self.alloc as *const ProtectedAlloc;
-            let array_ref: &mut [u8; N] = self
-                .alloc
-                .as_mut_slice()
-                .try_into()
-                .expect("allocation size mismatch");
+            let (data, relock) = self.alloc.write_guarded()?;
+            // SAFETY: The allocation is exactly N bytes, and valid while the
+            // guard borrows `self`
+            let array_ref = unsafe { &mut *data.cast::<[u8; N]>() };
 
-            Ok(ExposeGuardMut::new(array_ref, move || {
-                // SAFETY: The guard holds a mutable borrow of self, so alloc is still alive
-                unsafe {
-                    let _ = (*alloc_ptr).make_inaccessible();
-                }
-            }))
+            Ok(ExposeGuardMut::new(array_ref, relock))
         } else {
             let array_ref: &mut [u8; N] = self
                 .alloc

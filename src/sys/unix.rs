@@ -13,14 +13,28 @@ pub fn page_size() -> usize {
     unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
 }
 
+/// Whether pages can lose their lock while they are inaccessible.
+pub const LOSES_LOCKS: bool = false;
+
 /// Reserves address space that cannot be read or written until committed.
 pub fn reserve(len: usize) -> Result<*mut u8> {
+    map(len, libc::PROT_NONE)
+}
+
+/// Maps pages that are readable and writable at once. Unlike [`reserve`] and
+/// [`commit`], this can work at the limit on memory maps, because the system
+/// can merge the pages into a neighbouring map.
+pub fn allocate(len: usize) -> Result<*mut u8> {
+    map(len, libc::PROT_READ | libc::PROT_WRITE)
+}
+
+fn map(len: usize, protection: libc::c_int) -> Result<*mut u8> {
     // SAFETY: An anonymous mapping at an address the system picks
     let ptr = unsafe {
         libc::mmap(
             core::ptr::null_mut(),
             len,
-            libc::PROT_NONE,
+            protection,
             libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
             -1,
             0,
@@ -79,6 +93,33 @@ pub fn lock(ptr: *mut u8, len: usize) -> Result<()> {
 pub fn unlock(ptr: *mut u8, len: usize) {
     // SAFETY: The range belongs to the caller
     unsafe { libc::munlock(ptr as *const libc::c_void, len) };
+}
+
+/// Wipes pages that cannot be made writable, where the system has another way
+/// in. Returns whether it worked.
+pub fn wipe_protected(ptr: *mut u8, len: usize) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::unix::fs::FileExt;
+        // Writes here ignore the protection of private pages.
+        let memory = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/proc/self/mem");
+        let Ok(memory) = memory else {
+            return false;
+        };
+        let zeros = [0u8; 4096];
+        let start = ptr as u64;
+        (0..len).step_by(zeros.len()).all(|offset| {
+            let chunk = &zeros[..zeros.len().min(len - offset)];
+            memory.write_all_at(chunk, start + offset as u64).is_ok()
+        })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = (ptr, len);
+        false
+    }
 }
 
 /// Keeps pages out of core dumps, where the system can do that.

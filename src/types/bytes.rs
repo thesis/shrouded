@@ -41,6 +41,7 @@ impl ShroudedBytes {
     /// Creates a new `ShroudedBytes` by copying from a slice and zeroizing the source.
     ///
     /// The source slice is zeroized after the data is copied to protected memory.
+    /// If this fails, the source keeps its data.
     pub fn from_slice(source: &mut [u8]) -> Result<Self> {
         Self::from_slice_with_policy(source, Policy::default())
     }
@@ -152,7 +153,7 @@ impl ExposeGuarded for ShroudedBytes {
             let data = &self.alloc.as_slice()[..self.len];
 
             Ok(ExposeGuard::new(data, move || {
-                let _ = alloc_ref.end_read();
+                alloc_ref.end_read();
             }))
         } else {
             Ok(ExposeGuard::unguarded(&self.alloc.as_slice()[..self.len]))
@@ -163,16 +164,13 @@ impl ExposeGuarded for ShroudedBytes {
 impl ExposeGuardedMut for ShroudedBytes {
     fn expose_guarded_mut(&mut self) -> Result<ExposeGuardMut<'_, [u8]>> {
         if self.policy.protection_enabled() {
-            self.alloc.make_writable()?;
-            let alloc_ptr = &self.alloc as *const ProtectedAlloc;
-            let data = &mut self.alloc.as_mut_slice()[..self.len];
+            let len = self.len;
+            let (data, relock) = self.alloc.write_guarded()?;
+            // SAFETY: The pointer is valid for `len` bytes while the guard
+            // borrows `self`
+            let data = unsafe { core::slice::from_raw_parts_mut(data, len) };
 
-            Ok(ExposeGuardMut::new(data, move || {
-                // SAFETY: The guard holds a mutable borrow of self, so alloc is still alive
-                unsafe {
-                    let _ = (*alloc_ptr).make_inaccessible();
-                }
-            }))
+            Ok(ExposeGuardMut::new(data, relock))
         } else {
             Ok(ExposeGuardMut::unguarded(
                 &mut self.alloc.as_mut_slice()[..self.len],
@@ -184,7 +182,6 @@ impl ExposeGuardedMut for ShroudedBytes {
 impl fmt::Debug for ShroudedBytes {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ShroudedBytes")
-            .field("len", &self.len)
             .field("data", &"[REDACTED]")
             .finish()
     }

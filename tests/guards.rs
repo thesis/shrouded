@@ -6,6 +6,7 @@ use shrouded::{
     Expose, ExposeGuarded, ExposeGuardedMut, ExposeMut, Shroud, ShroudError, ShroudedArray,
     ShroudedBytes, ShroudedString,
 };
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Barrier;
 
 #[test]
@@ -131,4 +132,51 @@ fn locked_values_can_be_compared_and_stay_locked() {
     assert_eq!(a, a);
     assert!(is_locked(&a));
     assert!(!is_locked(&b));
+}
+
+/// A value that changes through a shared reference must be able to, under a
+/// guard as well.
+#[test]
+fn values_can_change_behind_a_guard() {
+    #[derive(zeroize::Zeroize)]
+    struct Counter(#[zeroize(skip)] AtomicUsize);
+
+    let secret = Shroud::new(Counter(AtomicUsize::new(0))).unwrap();
+    for _ in 0..3 {
+        secret
+            .expose_guarded()
+            .unwrap()
+            .0
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    assert_eq!(
+        secret.expose_guarded().unwrap().0.load(Ordering::Relaxed),
+        3
+    );
+
+    let secret = Shroud::new(Counter(AtomicUsize::new(0))).unwrap();
+    secret.expose().0.store(7, Ordering::Relaxed);
+    assert_eq!(secret.expose().0.load(Ordering::Relaxed), 7);
+}
+
+#[test]
+fn threads_can_compare_and_clone_while_others_hold_guards() {
+    let secret = ShroudedString::from_str("hunter2").unwrap();
+    let same = secret.try_clone().unwrap();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            for _ in 0..5_000 {
+                assert_eq!(&*secret.expose_guarded().unwrap(), "hunter2");
+            }
+        });
+        s.spawn(|| {
+            for _ in 0..5_000 {
+                assert!(secret == same);
+                match secret.try_clone() {
+                    Ok(clone) => assert!(clone == same),
+                    Err(e) => assert!(matches!(e, ShroudError::RegionLocked)),
+                }
+            }
+        });
+    });
 }

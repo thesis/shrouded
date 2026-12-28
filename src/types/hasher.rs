@@ -26,6 +26,9 @@ use crate::types::{ShroudedArray, ShroudedBytes};
 /// zeroized immediately after copying. This is unavoidable with the current
 /// `digest` API.
 ///
+/// The hash function may also leave parts of its input and state on the stack
+/// while it runs. Nothing here wipes those.
+///
 /// # Example
 ///
 /// ```ignore
@@ -43,6 +46,7 @@ where
     D: FixedOutputReset + Update + Default,
 {
     alloc: ProtectedAlloc,
+    policy: Policy,
     _marker: core::marker::PhantomData<D>,
 }
 
@@ -55,7 +59,8 @@ where
         Self::new_with_policy(Policy::default())
     }
 
-    /// Creates a new `ShroudedHasher` with a specific policy.
+    /// Creates a new `ShroudedHasher` with a specific policy, which also
+    /// applies to the hashes it returns.
     pub fn new_with_policy(policy: Policy) -> Result<Self> {
         let size = mem::size_of::<D>();
         let align = mem::align_of::<D>();
@@ -71,13 +76,11 @@ where
         // Initialize the hasher in protected memory
         let value = D::default();
         // SAFETY: alloc is properly sized and aligned for D
-        unsafe {
-            let ptr = alloc.as_mut_slice().as_mut_ptr() as *mut D;
-            ptr.write(value);
-        }
+        unsafe { alloc.as_mut_ptr().cast::<D>().write(value) };
 
         Ok(Self {
             alloc,
+            policy,
             _marker: core::marker::PhantomData,
         })
     }
@@ -86,7 +89,7 @@ where
     #[inline]
     fn inner_mut(&mut self) -> &mut D {
         // SAFETY: The memory was properly initialized with a D value
-        unsafe { &mut *(self.alloc.as_mut_slice().as_mut_ptr() as *mut D) }
+        unsafe { &mut *self.alloc.as_mut_ptr().cast::<D>() }
     }
 
     /// Updates the hasher with input data.
@@ -121,7 +124,7 @@ where
         self.finalize_into_reset(&mut output);
 
         // Copy to protected memory, then zeroize the stack copy
-        let result = ShroudedBytes::from_slice(output.as_mut_slice());
+        let result = ShroudedBytes::from_slice_with_policy(output.as_mut_slice(), self.policy);
         output.zeroize();
         result
     }
@@ -137,36 +140,29 @@ where
     /// The hash output is briefly on the stack before being copied to
     /// protected memory. The stack copy is zeroized immediately after.
     pub fn finalize_reset_array<const N: usize>(&mut self) -> Result<ShroudedArray<N>> {
+        assert_eq!(
+            D::output_size(),
+            N,
+            "output size {} does not match requested array size {}",
+            D::output_size(),
+            N
+        );
         let mut output = Output::<D>::default();
         self.finalize_into_reset(&mut output);
 
-        assert_eq!(
-            output.len(),
-            N,
-            "output size {} does not match requested array size {}",
-            output.len(),
-            N
-        );
-
         // Copy to protected memory, then zeroize the stack copy
-        let array: [u8; N] = output.as_slice().try_into().expect("size already verified");
+        let result = ShroudedArray::new_with_policy_and_init(self.policy, |array| {
+            array.copy_from_slice(&output);
+        });
         output.zeroize();
-        ShroudedArray::from_array(array)
+        result
     }
 
     /// Resets the hasher to its initial state without producing output.
     pub fn reset(&mut self) {
-        // Create a new default hasher and write it over the old one
-        // The old state will be overwritten (effectively zeroized by the new state)
-        let new_hasher = D::default();
-        // SAFETY: The memory is properly sized and aligned for D
-        unsafe {
-            let ptr = self.alloc.as_mut_slice().as_mut_ptr() as *mut D;
-            // Drop the old value (important for types with non-trivial Drop)
-            core::ptr::drop_in_place(ptr);
-            // Write the new value
-            ptr.write(new_hasher);
-        }
+        // This drops the old state and writes the new one over it, even if
+        // the destructor panics.
+        *self.inner_mut() = D::default();
     }
 }
 
@@ -178,7 +174,7 @@ where
         // Drop the hasher value before ProtectedAlloc zeroizes the raw bytes
         // SAFETY: The memory contains a valid D value
         unsafe {
-            let ptr = self.alloc.as_mut_slice().as_mut_ptr() as *mut D;
+            let ptr = self.alloc.as_mut_ptr().cast::<D>();
             core::ptr::drop_in_place(ptr);
         }
         // ProtectedAlloc will zeroize the memory when it drops
@@ -278,6 +274,75 @@ mod test_utils {
             expected.expose(),
             "Incremental hashing mismatch"
         );
+    }
+}
+
+#[cfg(test)]
+mod reset_tests {
+    use super::*;
+    use core::cell::Cell;
+    use digest::{consts::U1, FixedOutput, Reset};
+
+    thread_local! {
+        static LIVE: Cell<isize> = const { Cell::new(0) };
+        static PANIC_ON_DROP: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Counts how many exist, and panics on drop when asked to.
+    struct Fussy;
+
+    impl Default for Fussy {
+        fn default() -> Self {
+            LIVE.with(|n| n.set(n.get() + 1));
+            Fussy
+        }
+    }
+
+    impl Drop for Fussy {
+        fn drop(&mut self) {
+            LIVE.with(|n| n.set(n.get() - 1));
+            assert!(!PANIC_ON_DROP.with(|p| p.replace(false)), "asked to");
+        }
+    }
+
+    /// Not zero-sized, unlike the value it holds.
+    #[derive(Default)]
+    struct Hash(#[allow(dead_code)] Fussy, u8);
+
+    impl Update for Hash {
+        fn update(&mut self, data: &[u8]) {
+            self.1 ^= data.len() as u8;
+        }
+    }
+    impl Reset for Hash {
+        fn reset(&mut self) {
+            self.1 = 0;
+        }
+    }
+    impl OutputSizeUser for Hash {
+        type OutputSize = U1;
+    }
+    impl FixedOutput for Hash {
+        fn finalize_into(self, out: &mut Output<Self>) {
+            out[0] = self.1;
+        }
+    }
+    impl FixedOutputReset for Hash {
+        fn finalize_into_reset(&mut self, out: &mut Output<Self>) {
+            out[0] = self.1;
+            self.1 = 0;
+        }
+    }
+
+    #[test]
+    fn a_destructor_that_panics_in_reset_runs_once() {
+        let mut hasher = ShroudedHasher::<Hash>::new().unwrap();
+        PANIC_ON_DROP.with(|p| p.set(true));
+        let reset = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| hasher.reset()));
+        assert!(reset.is_err());
+        assert_eq!(LIVE.with(Cell::get), 1);
+        drop(hasher);
+        assert_eq!(LIVE.with(Cell::get), 0);
     }
 }
 

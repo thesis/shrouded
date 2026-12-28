@@ -1,6 +1,6 @@
 //! Platform-specific memory protection implementations.
 
-use crate::error::Result;
+use crate::error::{Result, ShroudError};
 use crate::policy::Policy;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -9,13 +9,79 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 mod dedicated;
 #[cfg(not(any(unix, windows)))]
 mod fallback;
-#[cfg_attr(unix, path = "unix.rs")]
-#[cfg_attr(windows, path = "windows.rs")]
+#[cfg_attr(miri, path = "miri.rs")]
+#[cfg_attr(all(unix, not(miri)), path = "unix.rs")]
+#[cfg_attr(all(windows, not(miri)), path = "windows.rs")]
 #[cfg(any(unix, windows))]
 mod platform;
 
-/// How many allocations the system refused to lock and the policy let through.
-static LOCK_FAILURES: AtomicUsize = AtomicUsize::new(0);
+/// Counts of the protections the system refused and the policy let through.
+struct Failures {
+    lock: AtomicUsize,
+    guard_pages: AtomicUsize,
+    dump_exclusion: AtomicUsize,
+    relock: AtomicUsize,
+    wipe: AtomicUsize,
+}
+
+static FAILURES: Failures = Failures {
+    lock: AtomicUsize::new(0),
+    guard_pages: AtomicUsize::new(0),
+    dump_exclusion: AtomicUsize::new(0),
+    relock: AtomicUsize::new(0),
+    wipe: AtomicUsize::new(0),
+};
+
+/// How often this process went without a protection because the system refused
+/// it. Returned by [`protection_failures`].
+///
+/// The counts only grow: a value still counts after it is dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct ProtectionFailures {
+    /// Values that are not locked into RAM, and can be written to swap. The
+    /// usual cause is a low `RLIMIT_MEMLOCK`.
+    pub lock: usize,
+    /// Values with no guard pages around them. The usual cause on Linux is the
+    /// limit on memory maps, `vm.max_map_count`.
+    pub guard_pages: usize,
+    /// Values that a core dump would include, on a system that can leave them
+    /// out.
+    pub dump_exclusion: usize,
+    /// Times a value stayed readable after its last guard dropped. This can
+    /// happen under every policy, since dropping a guard cannot return an
+    /// error.
+    pub relock: usize,
+    /// Values that could not be wiped before their memory was given back. This
+    /// can happen under every policy.
+    pub wipe: usize,
+}
+
+/// Returns how often this process went without a protection because the system
+/// refused it.
+///
+/// [`Policy::BestEffort`] lets a refused lock, guard page or core dump
+/// exclusion through. [`Policy::Strict`] returns an error for each instead.
+/// A protection that the platform lacks, or that was compiled out, does not
+/// count.
+///
+/// ```
+/// let failures = shrouded::protection_failures();
+/// if failures != Default::default() {
+///     eprintln!("some secrets are less protected than usual: {failures:?}");
+/// }
+/// ```
+#[must_use]
+pub fn protection_failures() -> ProtectionFailures {
+    let read = |count: &AtomicUsize| count.load(Ordering::Relaxed);
+    ProtectionFailures {
+        lock: read(&FAILURES.lock),
+        guard_pages: read(&FAILURES.guard_pages),
+        dump_exclusion: read(&FAILURES.dump_exclusion),
+        relock: read(&FAILURES.relock),
+        wipe: read(&FAILURES.wipe),
+    }
+}
 
 /// Returns how many protected allocations this process has made that the
 /// system refused to lock into RAM.
@@ -27,6 +93,8 @@ static LOCK_FAILURES: AtomicUsize = AtomicUsize::new(0);
 /// for no lock, so neither counts here. Nor does a platform with no memory
 /// lock, or a build without the `mlock` feature.
 ///
+/// [`protection_failures`] counts the other protections too.
+///
 /// ```
 /// let before = shrouded::lock_failures();
 /// let key = shrouded::ShroudedString::new("hunter2".to_string()).unwrap();
@@ -36,51 +104,60 @@ static LOCK_FAILURES: AtomicUsize = AtomicUsize::new(0);
 /// ```
 #[must_use]
 pub fn lock_failures() -> usize {
-    LOCK_FAILURES.load(Ordering::Relaxed)
+    protection_failures().lock
 }
 
-/// Locks pages for a value under `policy`. Returns whether they are locked.
-/// A refusal is an error under [`Policy::Strict`] and counts as a lock failure
-/// otherwise.
-#[cfg(any(unix, windows))]
-fn lock_for(policy: Policy, ptr: *mut u8, len: usize) -> Result<bool> {
-    if !cfg!(feature = "mlock") {
-        return Ok(false);
-    }
-    match platform::lock(ptr, len) {
-        Ok(()) => Ok(true),
-        Err(e) if policy.is_strict() => Err(e),
-        Err(_e) => {
-            LOCK_FAILURES.fetch_add(1, Ordering::Relaxed);
-            #[cfg(debug_assertions)]
-            eprintln!("shrouded: {_e}, continuing without memory locking");
-            Ok(false)
-        }
+/// Counts a protection that a value goes without. In debug builds, prints
+/// `message` too.
+fn report(count: &AtomicUsize, message: core::fmt::Arguments<'_>) {
+    count.fetch_add(1, Ordering::Relaxed);
+    if cfg!(debug_assertions) {
+        use std::io::Write;
+        // Unlike `eprintln!`, this does not panic if stderr is closed or full.
+        let _ = writeln!(std::io::stderr(), "shrouded: {message}");
     }
 }
 
-/// Undoes a successful [`lock_for`].
-#[cfg(any(unix, windows))]
-fn unlock(ptr: *mut u8, len: usize) {
-    platform::unlock(ptr, len);
+/// Checks that this build has every protection `policy` insists on.
+fn check_supported(policy: Policy) -> Result<()> {
+    let missing = if !policy.is_strict() {
+        return Ok(());
+    } else if !cfg!(any(unix, windows)) {
+        "this platform has no memory protection"
+    } else if !cfg!(feature = "mlock") {
+        "the `mlock` feature is off"
+    } else if !cfg!(feature = "guard-pages") {
+        "the `guard-pages` feature is off"
+    } else {
+        return Ok(());
+    };
+    Err(ShroudError::Unsupported(format!(
+        "Policy::Strict needs every protection, but {missing}"
+    )))
 }
 
 /// Allocates a zeroed, protected memory region.
 ///
-/// `alignment` must be a power of 2, no larger than a page.
+/// `alignment` must be a power of 2. One larger than a page is an error where
+/// values have pages of their own.
 pub fn allocate_aligned(size: usize, alignment: usize, policy: Policy) -> Result<MemoryRegion> {
     debug_assert!(alignment.is_power_of_two());
     let (ptr, backing) = if size == 0 {
         (core::ptr::NonNull::dangling().as_ptr(), Backing::Empty)
     } else {
+        check_supported(policy)?;
         #[cfg(any(unix, windows))]
         {
+            if alignment > platform::page_size() {
+                return Err(ShroudError::AllocationFailed(format!(
+                    "alignment of {alignment} is larger than a page"
+                )));
+            }
             let pages = dedicated::Dedicated::new(size, policy)?;
             (pages.data(), Backing::Dedicated(pages))
         }
         #[cfg(not(any(unix, windows)))]
         {
-            let _ = policy;
             let heap = fallback::Heap::new(size, alignment)?;
             (heap.data(), Backing::Heap(heap))
         }
@@ -89,6 +166,7 @@ pub fn allocate_aligned(size: usize, alignment: usize, policy: Policy) -> Result
     Ok(MemoryRegion {
         ptr,
         len: size,
+        read_protection: Protection::Read,
         access: Access::new(),
         backing,
     })
@@ -99,6 +177,8 @@ pub fn allocate_aligned(size: usize, alignment: usize, policy: Policy) -> Result
 pub struct MemoryRegion {
     ptr: *mut u8,
     len: usize,
+    /// The protection while a guard reads the memory.
+    read_protection: Protection,
     /// The current page protection and who depends on it.
     access: Access,
     backing: Backing,
@@ -123,6 +203,14 @@ impl Backing {
                 let _ = protection;
                 Ok(())
             }
+        }
+    }
+
+    fn restore_lock(&self) -> Result<()> {
+        match self {
+            #[cfg(any(unix, windows))]
+            Backing::Dedicated(pages) => pages.restore_lock(),
+            _ => Ok(()),
         }
     }
 }
@@ -174,16 +262,14 @@ unsafe impl Sync for MemoryRegion {}
 impl MemoryRegion {
     /// Returns the pointer to the usable data area.
     #[inline]
-    #[allow(dead_code)]
-    pub fn as_ptr(&self) -> *const u8 {
+    pub fn as_ptr(&self) -> *mut u8 {
         self.ptr
     }
 
-    /// Returns a mutable pointer to the usable data area.
-    #[inline]
-    #[allow(dead_code)]
-    pub fn as_mut_ptr(&mut self) -> *mut u8 {
-        self.ptr
+    /// Keeps the memory writable while guards read it. A value that can change
+    /// behind a shared reference, such as an atomic, needs that.
+    pub fn allow_writes_while_reading(&mut self) {
+        self.read_protection = Protection::ReadWrite;
     }
 
     /// Returns the size of the usable data area in bytes.
@@ -231,7 +317,11 @@ impl MemoryRegion {
     pub fn begin_read(&self) -> Result<()> {
         let mut state = self.access.lock();
         if state.protection == Protection::None {
-            self.set_protection(&mut state, Protection::Read)?;
+            self.set_protection(&mut state, self.read_protection)?;
+            if let Err(e) = self.backing.restore_lock() {
+                self.relock(&mut state);
+                return Err(e);
+            }
         }
         state.readers = state.readers.saturating_add(1);
         Ok(())
@@ -240,14 +330,13 @@ impl MemoryRegion {
     /// Ends a read, asking with `relock` for the memory to become
     /// inaccessible. That happens when the last read ends, unless a plain
     /// reference may still be in use.
-    pub fn end_read(&self, relock: bool) -> Result<()> {
+    pub fn end_read(&self, relock: bool) {
         let mut state = self.access.lock();
         state.readers = state.readers.saturating_sub(1);
         state.relock |= relock;
         if state.readers == 0 && state.relock && !state.is_exposed {
-            self.set_protection(&mut state, Protection::None)?;
+            self.relock(&mut state);
         }
-        Ok(())
     }
 
     /// Keeps the memory readable for a plain reference, until the next
@@ -266,30 +355,51 @@ impl MemoryRegion {
     /// The exclusive borrow means no guard or plain reference is alive, so
     /// this forgets them.
     pub fn make_writable(&mut self) -> Result<()> {
-        let mut state = self.access.lock();
+        // Does not wait for the lock. In a forked child, a thread that no
+        // longer exists may hold it.
+        let state = self.access.state.get_mut();
+        let state = state.unwrap_or_else(PoisonError::into_inner);
         state.readers = 0;
         state.relock = false;
         state.is_exposed = false;
-        self.set_protection(&mut state, Protection::ReadWrite)
+        apply(
+            &self.backing,
+            &self.access.is_protected,
+            state,
+            Protection::ReadWrite,
+        )
     }
 
-    /// Makes the memory inaccessible (PROT_NONE).
-    pub fn make_inaccessible(&self) -> Result<()> {
+    /// Makes the memory readable and writable for a mutable guard.
+    pub fn begin_write(&mut self) -> Result<()> {
+        self.make_writable()?;
+        let restored = self.backing.restore_lock();
+        if restored.is_err() {
+            self.end_write();
+        }
+        restored
+    }
+
+    /// Makes the memory inaccessible (PROT_NONE) after a mutable guard.
+    pub fn end_write(&self) {
         let mut state = self.access.lock();
         state.relock = true;
-        self.set_protection(&mut state, Protection::None)
+        self.relock(&mut state);
     }
 
     fn set_protection(&self, state: &mut AccessState, protection: Protection) -> Result<()> {
-        if state.protection == protection {
-            return Ok(());
+        apply(&self.backing, &self.access.is_protected, state, protection)
+    }
+
+    /// Makes the memory inaccessible. A guard that drops cannot return an
+    /// error, so this counts a refusal.
+    fn relock(&self, state: &mut AccessState) {
+        if let Err(e) = self.set_protection(state, Protection::None) {
+            report(
+                &FAILURES.relock,
+                format_args!("{e}, so a secret stays readable"),
+            );
         }
-        self.backing.protect(protection)?;
-        state.protection = protection;
-        self.access
-            .is_protected
-            .store(protection == Protection::None, Ordering::Release);
-        Ok(())
     }
 
     /// Zeroizes the memory contents using volatile writes.
@@ -298,24 +408,41 @@ impl MemoryRegion {
             return;
         }
 
-        if self.make_writable().is_err() {
-            // Failed to unprotect memory for zeroization.
-            // This is a security concern but we can't do much about it.
-            #[cfg(debug_assertions)]
-            eprintln!("shrouded: WARNING - failed to unprotect memory for zeroization");
+        if let Err(e) = self.make_writable() {
+            #[cfg(any(unix, windows))]
+            if platform::wipe_protected(self.ptr, self.len) {
+                return;
+            }
+            report(
+                &FAILURES.wipe,
+                format_args!("{e}, so a secret was not wiped"),
+            );
             return;
         }
 
         // Use volatile writes to prevent optimizer from eliding the zeroization
-        unsafe {
-            let slice = core::slice::from_raw_parts_mut(self.ptr, self.len);
-            for byte in slice.iter_mut() {
-                core::ptr::write_volatile(byte, 0);
-            }
+        for i in 0..self.len {
+            // SAFETY: The memory is writable, and nothing borrows it
+            unsafe { self.ptr.add(i).write_volatile(0) };
         }
         // Memory barrier to ensure the writes complete
         core::sync::atomic::compiler_fence(Ordering::SeqCst);
     }
+}
+
+fn apply(
+    backing: &Backing,
+    is_protected: &AtomicBool,
+    state: &mut AccessState,
+    protection: Protection,
+) -> Result<()> {
+    if state.protection == protection {
+        return Ok(());
+    }
+    backing.protect(protection)?;
+    state.protection = protection;
+    is_protected.store(protection == Protection::None, Ordering::Release);
+    Ok(())
 }
 
 impl Drop for MemoryRegion {

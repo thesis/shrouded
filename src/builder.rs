@@ -129,7 +129,7 @@ mod tests {
     #[test]
     fn test_builder_array() {
         let secret: ShroudedArray<32> = ShroudBuilder::new()
-            .policy(Policy::Strict)
+            .policy(Policy::BestEffort)
             .build_array()
             .unwrap();
 

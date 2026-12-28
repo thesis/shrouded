@@ -28,6 +28,22 @@ pub fn page_size() -> usize {
     info.dwPageSize as usize
 }
 
+/// Whether pages can lose their lock while they are inaccessible. Windows
+/// cannot lock `PAGE_NOACCESS` pages, and does not say what becomes of a lock
+/// they already have.
+pub const LOSES_LOCKS: bool = true;
+
+/// Maps pages that are readable and writable at once.
+pub fn allocate(len: usize) -> Result<*mut u8> {
+    let kind = MEM_RESERVE | MEM_COMMIT;
+    // SAFETY: A new range at an address the system picks
+    let ptr = unsafe { VirtualAlloc(core::ptr::null(), len, kind, PAGE_READWRITE) };
+    if ptr.is_null() {
+        return Err(ShroudError::AllocationFailed(last_error("VirtualAlloc")));
+    }
+    Ok(ptr as *mut u8)
+}
+
 /// Reserves address space that cannot be read or written until committed.
 pub fn reserve(len: usize) -> Result<*mut u8> {
     // SAFETY: A new range at an address the system picks
@@ -82,6 +98,11 @@ pub fn lock(ptr: *mut u8, len: usize) -> Result<()> {
 pub fn unlock(ptr: *mut u8, len: usize) {
     // SAFETY: The range belongs to the caller
     unsafe { VirtualUnlock(ptr as *const _, len) };
+}
+
+/// Windows has no other way to write to protected pages.
+pub fn wipe_protected(_ptr: *mut u8, _len: usize) -> bool {
+    false
 }
 
 /// Windows has no way to keep pages out of a crash dump.

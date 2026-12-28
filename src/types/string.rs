@@ -37,33 +37,25 @@ pub struct ShroudedString {
 impl ShroudedString {
     /// Creates a new `ShroudedString` from a `String`, consuming and zeroizing it.
     ///
-    /// The original `String` is zeroized after copying to protected memory.
+    /// The original `String` is zeroized, even if this fails.
     pub fn new(source: String) -> Result<Self> {
         Self::new_with_policy(source, Policy::default())
     }
 
     /// Creates a new `ShroudedString` with a specific policy.
     ///
-    /// After copying to protected memory, the source `String` is zeroized with
-    /// [`Zeroize`], which clears the full heap allocation including any spare
-    /// capacity (not only the used length).
+    /// The source `String` is zeroized with [`Zeroize`], which clears the full
+    /// heap allocation including any spare capacity (not only the used length).
+    /// That happens even if this fails.
     pub fn new_with_policy(mut source: String, policy: Policy) -> Result<Self> {
-        let len = source.len();
-        let mut alloc = ProtectedAlloc::new(len, policy)?;
-
-        // SAFETY: String's underlying bytes are valid for mutation.
-        // Use write_and_zeroize_source to atomically copy and zeroize,
-        // avoiding a window where the secret exists in both locations.
-        unsafe {
-            let bytes = source.as_bytes_mut();
-            alloc.write_and_zeroize_source(bytes)?;
-        }
+        let result = Self::from_str_with_policy(&source, policy);
         source.zeroize();
-
-        Ok(Self { alloc, len, policy })
+        result
     }
 
     /// Creates a new `ShroudedString` from a mutable string slice, zeroizing the source.
+    ///
+    /// If this fails, the source keeps its data.
     pub fn from_str_mut(source: &mut str) -> Result<Self> {
         Self::from_str_mut_with_policy(source, Policy::default())
     }
@@ -194,7 +186,7 @@ impl ExposeGuarded for ShroudedString {
             let s = unsafe { core::str::from_utf8_unchecked(&self.alloc.as_slice()[..self.len]) };
 
             Ok(ExposeGuard::new(s, move || {
-                let _ = alloc_ref.end_read();
+                alloc_ref.end_read();
             }))
         } else {
             // SAFETY: We validated UTF-8 on construction
@@ -207,19 +199,15 @@ impl ExposeGuarded for ShroudedString {
 impl ExposeGuardedMut for ShroudedString {
     fn expose_guarded_mut(&mut self) -> Result<ExposeGuardMut<'_, str>> {
         if self.policy.protection_enabled() {
-            self.alloc.make_writable()?;
-            let alloc_ptr = &self.alloc as *const ProtectedAlloc;
+            let len = self.len;
+            let (data, relock) = self.alloc.write_guarded()?;
+            // SAFETY: The pointer is valid for `len` bytes while the guard
+            // borrows `self`
+            let data = unsafe { core::slice::from_raw_parts_mut(data, len) };
             // SAFETY: We validated UTF-8 on construction
-            let s = unsafe {
-                core::str::from_utf8_unchecked_mut(&mut self.alloc.as_mut_slice()[..self.len])
-            };
+            let s = unsafe { core::str::from_utf8_unchecked_mut(data) };
 
-            Ok(ExposeGuardMut::new(s, move || {
-                // SAFETY: The guard holds a mutable borrow of self, so alloc is still alive
-                unsafe {
-                    let _ = (*alloc_ptr).make_inaccessible();
-                }
-            }))
+            Ok(ExposeGuardMut::new(s, relock))
         } else {
             // SAFETY: We validated UTF-8 on construction
             let s = unsafe {
@@ -233,7 +221,6 @@ impl ExposeGuardedMut for ShroudedString {
 impl fmt::Debug for ShroudedString {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ShroudedString")
-            .field("len", &self.len)
             .field("data", &"[REDACTED]")
             .finish()
     }
@@ -266,8 +253,8 @@ impl TryFrom<&str> for ShroudedString {
     type Error = ShroudError;
 
     fn try_from(value: &str) -> Result<Self> {
-        // Note: This creates a copy since we can't zeroize a &str
-        Self::new(value.to_string())
+        // The source stays in place, since we can't zeroize a &str
+        Self::from_str(value)
     }
 }
 
