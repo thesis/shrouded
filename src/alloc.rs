@@ -129,6 +129,11 @@ impl ProtectedAlloc {
         self.region.end_read(true);
     }
 
+    /// Records that memory the value owns elsewhere could not be wiped.
+    pub fn set_wipe_incomplete(&mut self) {
+        self.region.set_wipe_incomplete();
+    }
+
     /// Reads the data for a moment, whether or not it is protected, and
     /// leaves it as protected as it was.
     ///

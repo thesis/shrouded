@@ -37,6 +37,10 @@ thread_local! {
     /// was unmapped.
     static WATCHED: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
     static WAS_WIPED: Cell<Option<bool>> = const { Cell::new(None) };
+    /// A secret for a forked child to drop, right after each change of
+    /// protection, and how many children did so cleanly.
+    static FORK_WITH: Cell<*const Shroud<[u8; 32]>> = const { Cell::new(std::ptr::null()) };
+    static CLEAN_CHILDREN: Cell<usize> = const { Cell::new(0) };
     /// Bytes mapped less bytes unmapped.
     static MAPPED: Cell<isize> = const { Cell::new(0) };
     /// Whether to look for `NEEDLE` in freed heap memory, and if it was there.
@@ -89,7 +93,22 @@ pub unsafe extern "C" fn mprotect(ptr: *mut c_void, len: size_t, protection: c_i
     if is_refused {
         return -1;
     }
-    pass_on(libc::SYS_mprotect, ptr, len, protection)
+    let result = pass_on(libc::SYS_mprotect, ptr, len, protection);
+    let secret = FORK_WITH.with(Cell::get);
+    if !secret.is_null() {
+        let child = libc::fork();
+        if child == 0 {
+            FORK_WITH.with(|f| f.set(std::ptr::null()));
+            drop(std::ptr::read(secret));
+            libc::_exit(0);
+        }
+        let mut status = -1;
+        libc::waitpid(child, &mut status, 0);
+        if status == 0 {
+            CLEAN_CHILDREN.with(|n| n.set(n.get() + 1));
+        }
+    }
+    result
 }
 
 /// # Safety
@@ -312,6 +331,32 @@ fn a_secret_that_cannot_be_reopened_is_still_wiped() {
     let is_wiped = while_failing(Call::MakeWritable, || is_wiped_on_drop(secret, first, 9000));
     assert!(is_wiped);
     assert_eq!(protection_failures(), before);
+}
+
+#[test]
+fn heap_memory_that_cannot_be_wiped_is_counted() {
+    let _turn = take_turn();
+    let secret = Shroud::new(needle()).unwrap();
+    drop(secret.expose_guarded().unwrap());
+    let before = protection_failures().wipe;
+    while_failing(Call::MakeWritable, || drop(secret));
+    assert_eq!(protection_failures().wipe, before + 1);
+}
+
+/// A thread can fork while another is part of the way through opening or
+/// closing a value.
+#[test]
+fn a_child_can_drop_a_secret_whose_pages_were_changing() {
+    let _turn = take_turn();
+    let mut secret = Shroud::new([7u8; 32]).unwrap();
+    CLEAN_CHILDREN.with(|n| n.set(0));
+    FORK_WITH.with(|f| f.set(&secret));
+    drop(secret.expose_guarded().unwrap());
+    drop(secret.expose_guarded().unwrap());
+    FORK_WITH.with(|f| f.set(std::ptr::null()));
+    // Closed, opened and closed again.
+    assert_eq!(CLEAN_CHILDREN.with(Cell::get), 3);
+    assert_eq!(secret.expose_guarded_mut().unwrap()[0], 7);
 }
 
 #[test]

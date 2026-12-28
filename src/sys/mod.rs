@@ -166,6 +166,7 @@ pub fn allocate_aligned(size: usize, alignment: usize, policy: Policy) -> Result
     Ok(MemoryRegion {
         ptr,
         len: size,
+        is_wipe_incomplete: false,
         read_protection: Protection::Read,
         access: Access::new(),
         backing,
@@ -177,6 +178,8 @@ pub fn allocate_aligned(size: usize, alignment: usize, policy: Policy) -> Result
 pub struct MemoryRegion {
     ptr: *mut u8,
     len: usize,
+    /// Memory that the value owns elsewhere could not be wiped.
+    is_wipe_incomplete: bool,
     /// The protection while a guard reads the memory.
     read_protection: Protection,
     /// The current page protection and who depends on it.
@@ -402,6 +405,12 @@ impl MemoryRegion {
         }
     }
 
+    /// Records that memory the value owns elsewhere could not be wiped, to be
+    /// counted when this drops.
+    pub fn set_wipe_incomplete(&mut self) {
+        self.is_wipe_incomplete = true;
+    }
+
     /// Zeroizes the memory contents using volatile writes.
     fn zeroize(&mut self) {
         if self.len == 0 {
@@ -410,14 +419,22 @@ impl MemoryRegion {
 
         if let Err(e) = self.make_writable() {
             #[cfg(any(unix, windows))]
-            if platform::wipe_protected(self.ptr, self.len) {
-                return;
+            let is_wiped = platform::wipe_protected(self.ptr, self.len);
+            #[cfg(not(any(unix, windows)))]
+            let is_wiped = false;
+            if !is_wiped || self.is_wipe_incomplete {
+                report(
+                    &FAILURES.wipe,
+                    format_args!("{e}, so a secret was not wiped"),
+                );
             }
+            return;
+        }
+        if self.is_wipe_incomplete {
             report(
                 &FAILURES.wipe,
-                format_args!("{e}, so a secret was not wiped"),
+                format_args!("a secret's heap memory was not wiped"),
             );
-            return;
         }
 
         // Use volatile writes to prevent optimizer from eliding the zeroization
@@ -439,9 +456,23 @@ fn apply(
     if state.protection == protection {
         return Ok(());
     }
-    backing.protect(protection)?;
-    state.protection = protection;
-    is_protected.store(protection == Protection::None, Ordering::Release);
+    // Another thread may fork at any point here, and the child then has to drop
+    // the value with what it finds. So the state never claims more access than
+    // the pages allow: it changes before they close and after they open. The
+    // writes are volatile to keep them in that order.
+    let current = &mut state.protection;
+    let previous = *current;
+    let closes = protection == Protection::None;
+    if closes {
+        // SAFETY: `current` is a live reference, here and below
+        unsafe { core::ptr::write_volatile(current, protection) };
+    }
+    if let Err(e) = backing.protect(protection) {
+        unsafe { core::ptr::write_volatile(current, previous) };
+        return Err(e);
+    }
+    is_protected.store(closes, Ordering::Release);
+    unsafe { core::ptr::write_volatile(current, protection) };
     Ok(())
 }
 

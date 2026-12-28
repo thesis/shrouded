@@ -69,14 +69,38 @@ impl<T: Zeroize> Shroud<T> {
     }
 
     /// Creates a new `Shroud<T>` with a specific policy.
-    pub fn new_with_policy(value: T, policy: Policy) -> Result<Self> {
-        let mut value = Some(value);
-        let result = Self::new_with_policy_and_init(policy, || {
-            value.take().expect("this closure runs at most once")
-        });
-        // The value is still here if there was no memory for it.
-        value.zeroize();
-        result
+    pub fn new_with_policy(mut value: T, policy: Policy) -> Result<Self> {
+        let mut alloc = match Self::allocate(policy) {
+            Ok(alloc) => alloc,
+            Err(e) => {
+                value.zeroize();
+                return Err(e);
+            }
+        };
+        // Written from here, with no moves in between that would copy it to
+        // other parts of the stack.
+        // SAFETY: alloc is properly sized and aligned for T
+        unsafe { alloc.as_mut_ptr().cast::<T>().write(value) };
+
+        Ok(Self {
+            alloc,
+            policy,
+            _marker: core::marker::PhantomData,
+        })
+    }
+
+    /// Allocates memory for a `T`, without a value in it yet.
+    fn allocate(policy: Policy) -> Result<ProtectedAlloc> {
+        let size = mem::size_of::<T>();
+        if size == 0 {
+            return Err(ShroudError::AllocationFailed(
+                "cannot shroud zero-sized types".to_string(),
+            ));
+        }
+        let mut alloc = ProtectedAlloc::new_aligned(size, mem::align_of::<T>(), policy)?;
+        // A `Cell` or an atomic can change through a shared reference.
+        alloc.allow_writes_while_reading();
+        Ok(alloc)
     }
 
     /// Creates a new `Shroud<T>` initialized with a closure.
@@ -111,19 +135,7 @@ impl<T: Zeroize> Shroud<T> {
     where
         F: FnOnce() -> T,
     {
-        let size = mem::size_of::<T>();
-        let align = mem::align_of::<T>();
-        if size == 0 {
-            return Err(ShroudError::AllocationFailed(
-                "cannot shroud zero-sized types".to_string(),
-            ));
-        }
-
-        let mut alloc = ProtectedAlloc::new_aligned(size, align, policy)?;
-
-        // A `Cell` or an atomic can change through a shared reference.
-        alloc.allow_writes_while_reading();
-
+        let mut alloc = Self::allocate(policy)?;
         let value = f();
         // SAFETY: alloc is properly sized and aligned for T
         unsafe { alloc.as_mut_ptr().cast::<T>().write(value) };
@@ -219,6 +231,9 @@ impl<T: Zeroize> Drop for Shroud<T> {
     fn drop(&mut self) {
         // Guarded access leaves the memory inaccessible.
         if self.alloc.make_writable().is_err() {
+            if mem::needs_drop::<T>() {
+                self.alloc.set_wipe_incomplete();
+            }
             return;
         }
         // Wipe the value, then drop it to free anything it owns. The
