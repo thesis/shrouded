@@ -5,11 +5,14 @@ use crate::policy::Policy;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+#[cfg(any(unix, windows))]
+mod dedicated;
+#[cfg(not(any(unix, windows)))]
 mod fallback;
-#[cfg(unix)]
-mod unix;
-#[cfg(windows)]
-mod windows;
+#[cfg_attr(unix, path = "unix.rs")]
+#[cfg_attr(windows, path = "windows.rs")]
+#[cfg(any(unix, windows))]
+mod platform;
 
 /// How many allocations the system refused to lock and the policy let through.
 static LOCK_FAILURES: AtomicUsize = AtomicUsize::new(0);
@@ -36,70 +39,92 @@ pub fn lock_failures() -> usize {
     LOCK_FAILURES.load(Ordering::Relaxed)
 }
 
-/// Counts an allocation that stays unlocked.
+/// Locks pages for a value under `policy`. Returns whether they are locked.
+/// A refusal is an error under [`Policy::Strict`] and counts as a lock failure
+/// otherwise.
 #[cfg(any(unix, windows))]
-fn count_lock_failure() {
-    LOCK_FAILURES.fetch_add(1, Ordering::Relaxed);
+fn lock_for(policy: Policy, ptr: *mut u8, len: usize) -> Result<bool> {
+    if !cfg!(feature = "mlock") {
+        return Ok(false);
+    }
+    match platform::lock(ptr, len) {
+        Ok(()) => Ok(true),
+        Err(e) if policy.is_strict() => Err(e),
+        Err(_e) => {
+            LOCK_FAILURES.fetch_add(1, Ordering::Relaxed);
+            #[cfg(debug_assertions)]
+            eprintln!("shrouded: {_e}, continuing without memory locking");
+            Ok(false)
+        }
+    }
 }
 
-/// Page size for the current platform.
-#[allow(dead_code)]
-pub fn page_size() -> usize {
-    platform_impl::page_size()
+/// Undoes a successful [`lock_for`].
+#[cfg(any(unix, windows))]
+fn unlock(ptr: *mut u8, len: usize) {
+    platform::unlock(ptr, len);
 }
 
-/// Allocates a protected memory region.
+/// Allocates a zeroed, protected memory region.
 ///
-/// The returned region will have:
-/// - Memory locked to physical RAM (mlock) if enabled
-/// - Guard pages before and after (if enabled)
-/// - Core dump exclusion (MADV_DONTDUMP on Linux/Android)
-#[allow(dead_code)]
-pub fn allocate(size: usize, policy: Policy) -> Result<MemoryRegion> {
-    allocate_aligned(size, 1, policy)
-}
-
-/// Allocates a protected memory region with the specified alignment.
-///
-/// # Arguments
-/// * `size` - Size of the data region in bytes
-/// * `alignment` - Required alignment in bytes (must be a power of 2 and <= page_size)
-/// * `policy` - Memory protection policy
-///
-/// The returned region will have:
-/// - Memory locked to physical RAM (mlock) if enabled
-/// - Guard pages before and after (if enabled)
-/// - Core dump exclusion (MADV_DONTDUMP on Linux/Android)
-/// - Data pointer aligned to the requested alignment
+/// `alignment` must be a power of 2, no larger than a page.
 pub fn allocate_aligned(size: usize, alignment: usize, policy: Policy) -> Result<MemoryRegion> {
-    platform_impl::allocate_aligned(size, alignment, policy)
+    debug_assert!(alignment.is_power_of_two());
+    let (ptr, backing) = if size == 0 {
+        (core::ptr::NonNull::dangling().as_ptr(), Backing::Empty)
+    } else {
+        #[cfg(any(unix, windows))]
+        {
+            let pages = dedicated::Dedicated::new(size, policy)?;
+            (pages.data(), Backing::Dedicated(pages))
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = policy;
+            let heap = fallback::Heap::new(size, alignment)?;
+            (heap.data(), Backing::Heap(heap))
+        }
+    };
+    debug_assert!(size == 0 || (ptr as usize) % alignment == 0);
+    Ok(MemoryRegion {
+        ptr,
+        len: size,
+        access: Access::new(),
+        backing,
+    })
 }
 
-/// A protected memory region.
-///
-/// This struct manages the lifecycle of protected memory, including:
-/// - Page-aligned allocation with optional guard pages
-/// - Memory locking (mlock/VirtualLock)
-/// - Core dump exclusion
-/// - Zeroization and cleanup on drop
+/// A protected memory region. Its contents are wiped on drop, before the
+/// memory is given back.
 pub struct MemoryRegion {
-    /// Pointer to the usable data area (after the leading guard page, if any).
     ptr: *mut u8,
-    /// Size of the usable data area in bytes.
     len: usize,
-    /// Pointer to the start of the entire allocation (including guard pages).
-    alloc_ptr: *mut u8,
-    /// Total size of the allocation (including guard pages).
-    alloc_len: usize,
-    /// Alignment of the allocation (used for deallocation on fallback platforms).
-    alloc_align: usize,
-    /// Whether memory is currently locked with mlock.
-    is_locked: bool,
-    /// Whether guard pages are present.
-    #[allow(dead_code)]
-    has_guard_pages: bool,
     /// The current page protection and who depends on it.
     access: Access,
+    backing: Backing,
+}
+
+/// Where a region's memory comes from. Dropping it gives the memory back.
+enum Backing {
+    /// A value of zero bytes.
+    Empty,
+    #[cfg(any(unix, windows))]
+    Dedicated(dedicated::Dedicated),
+    #[cfg(not(any(unix, windows)))]
+    Heap(#[allow(dead_code)] fallback::Heap),
+}
+
+impl Backing {
+    fn protect(&self, protection: Protection) -> Result<()> {
+        match self {
+            #[cfg(any(unix, windows))]
+            Backing::Dedicated(pages) => pages.protect(protection),
+            _ => {
+                let _ = protection;
+                Ok(())
+            }
+        }
+    }
 }
 
 /// The page protection of a region, and how many read guards depend on it.
@@ -113,6 +138,12 @@ struct Access {
 struct AccessState {
     protection: Protection,
     readers: usize,
+    /// A guard has dropped, so the memory becomes inaccessible when nothing
+    /// reads it.
+    relock: bool,
+    /// A plain reference was handed out. It may still be in use, so the
+    /// memory stays readable until the next exclusive access.
+    is_exposed: bool,
 }
 
 impl Access {
@@ -122,6 +153,8 @@ impl Access {
             state: Mutex::new(AccessState {
                 protection: Protection::ReadWrite,
                 readers: 0,
+                relock: false,
+                is_exposed: false,
             }),
             is_protected: AtomicBool::new(false),
         }
@@ -204,36 +237,54 @@ impl MemoryRegion {
         Ok(())
     }
 
-    /// Ends a read. The last one to end makes the memory inaccessible.
-    pub fn end_read(&self) -> Result<()> {
+    /// Ends a read, asking with `relock` for the memory to become
+    /// inaccessible. That happens when the last read ends, unless a plain
+    /// reference may still be in use.
+    pub fn end_read(&self, relock: bool) -> Result<()> {
         let mut state = self.access.lock();
         state.readers = state.readers.saturating_sub(1);
-        if state.readers == 0 {
+        state.relock |= relock;
+        if state.readers == 0 && state.relock && !state.is_exposed {
             self.set_protection(&mut state, Protection::None)?;
         }
         Ok(())
     }
 
+    /// Keeps the memory readable for a plain reference, until the next
+    /// exclusive access. Returns false if the memory is inaccessible.
+    pub fn expose(&self) -> bool {
+        let mut state = self.access.lock();
+        if state.protection == Protection::None {
+            return false;
+        }
+        state.is_exposed = true;
+        true
+    }
+
     /// Makes the memory readable and writable.
     ///
-    /// The exclusive borrow means no read guard is alive, so a read still
-    /// counted belongs to a leaked guard and is forgotten.
+    /// The exclusive borrow means no guard or plain reference is alive, so
+    /// this forgets them.
     pub fn make_writable(&mut self) -> Result<()> {
         let mut state = self.access.lock();
         state.readers = 0;
+        state.relock = false;
+        state.is_exposed = false;
         self.set_protection(&mut state, Protection::ReadWrite)
     }
 
     /// Makes the memory inaccessible (PROT_NONE).
     pub fn make_inaccessible(&self) -> Result<()> {
-        self.set_protection(&mut self.access.lock(), Protection::None)
+        let mut state = self.access.lock();
+        state.relock = true;
+        self.set_protection(&mut state, Protection::None)
     }
 
     fn set_protection(&self, state: &mut AccessState, protection: Protection) -> Result<()> {
         if state.protection == protection {
             return Ok(());
         }
-        platform_impl::protect(self.ptr, self.len, protection)?;
+        self.backing.protect(protection)?;
         state.protection = protection;
         self.access
             .is_protected
@@ -269,16 +320,8 @@ impl MemoryRegion {
 
 impl Drop for MemoryRegion {
     fn drop(&mut self) {
-        // 1. Zeroize the data
+        // `backing` drops after this, and gives the memory back.
         self.zeroize();
-
-        // 2. Unlock the memory (munlock)
-        if self.is_locked {
-            let _ = platform_impl::unlock(self.alloc_ptr, self.alloc_len);
-        }
-
-        // 3. Deallocate (munmap/VirtualFree)
-        let _ = platform_impl::deallocate(self.alloc_ptr, self.alloc_len, self.alloc_align);
     }
 }
 
@@ -293,13 +336,3 @@ pub enum Protection {
     /// Read and write access (PROT_READ | PROT_WRITE).
     ReadWrite,
 }
-
-// Select the appropriate platform implementation
-#[cfg(unix)]
-use unix as platform_impl;
-
-#[cfg(windows)]
-use windows as platform_impl;
-
-#[cfg(not(any(unix, windows)))]
-use fallback as platform_impl;

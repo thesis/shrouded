@@ -164,7 +164,7 @@ impl<T: Zeroize> Shroud<T> {
     /// bytes or platform-dependent representations.
     pub fn ct_eq(&self, other: &Self) -> subtle::Choice {
         use subtle::ConstantTimeEq;
-        self.alloc.as_slice().ct_eq(other.alloc.as_slice())
+        self.alloc.read().ct_eq(&other.alloc.read())
     }
 }
 
@@ -174,7 +174,7 @@ impl<T: Zeroize> Expose for Shroud<T> {
     #[inline]
     fn expose(&self) -> &T {
         // SAFETY: The memory was properly initialized with a T value
-        unsafe { &*(self.alloc.as_slice().as_ptr() as *const T) }
+        unsafe { &*(self.alloc.expose().as_ptr() as *const T) }
     }
 }
 
@@ -259,7 +259,10 @@ impl<T: Zeroize> fmt::Debug for Shroud<T> {
 
 impl<T: Zeroize + PartialEq> PartialEq for Shroud<T> {
     fn eq(&self, other: &Self) -> bool {
-        self.expose() == other.expose()
+        let (a, b) = (self.alloc.read(), other.alloc.read());
+        // SAFETY: Both hold an initialized T, readable while `a` and `b` live
+        let (a, b) = unsafe { (&*(a.as_ptr() as *const T), &*(b.as_ptr() as *const T)) };
+        a == b
     }
 }
 

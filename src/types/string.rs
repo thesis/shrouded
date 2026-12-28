@@ -152,7 +152,7 @@ impl ShroudedString {
         let mut alloc = ProtectedAlloc::new(self.len, self.policy)?;
         alloc
             .as_mut_slice()
-            .copy_from_slice(&self.alloc.as_slice()[..self.len]);
+            .copy_from_slice(&self.alloc.read()[..self.len]);
         Ok(Self {
             alloc,
             len: self.len,
@@ -163,7 +163,7 @@ impl ShroudedString {
     /// Returns the string as bytes.
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
-        &self.alloc.as_slice()[..self.len]
+        &self.alloc.expose()[..self.len]
     }
 }
 
@@ -173,7 +173,7 @@ impl Expose for ShroudedString {
     #[inline]
     fn expose(&self) -> &str {
         // SAFETY: We validated UTF-8 on construction
-        unsafe { core::str::from_utf8_unchecked(&self.alloc.as_slice()[..self.len]) }
+        unsafe { core::str::from_utf8_unchecked(&self.alloc.expose()[..self.len]) }
     }
 }
 
@@ -247,7 +247,8 @@ impl PartialEq for ShroudedString {
         if self.len != other.len {
             return false;
         }
-        self.as_bytes().ct_eq(other.as_bytes()).into()
+        let (a, b) = (self.alloc.read(), other.alloc.read());
+        a[..self.len].ct_eq(&b[..other.len]).into()
     }
 }
 

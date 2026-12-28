@@ -156,6 +156,10 @@ pub trait ExposeMut: Expose {
 ///
 /// Guards on one value can overlap. The memory becomes inaccessible when the
 /// last one drops.
+///
+/// Mixing the two on one value gives up the re-locking: a reference from
+/// `expose()` may outlive a guard, so once it has been called the memory stays
+/// readable until the next `&mut` access.
 pub trait ExposeGuarded: Expose {
     /// Exposes the protected data with a guard that re-locks on drop.
     ///

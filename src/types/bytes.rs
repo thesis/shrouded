@@ -119,7 +119,7 @@ impl ShroudedBytes {
             return Err(crate::error::ShroudError::RegionLocked);
         }
         let mut alloc = ProtectedAlloc::new(self.len, self.policy)?;
-        alloc.as_mut_slice().copy_from_slice(self.alloc.as_slice());
+        alloc.as_mut_slice().copy_from_slice(&self.alloc.read());
         Ok(Self {
             alloc,
             len: self.len,
@@ -133,7 +133,7 @@ impl Expose for ShroudedBytes {
 
     #[inline]
     fn expose(&self) -> &[u8] {
-        &self.alloc.as_slice()[..self.len]
+        &self.alloc.expose()[..self.len]
     }
 }
 
@@ -198,7 +198,8 @@ impl PartialEq for ShroudedBytes {
         if self.len != other.len {
             return false;
         }
-        self.expose().ct_eq(other.expose()).into()
+        let (a, b) = (self.alloc.read(), other.alloc.read());
+        a[..self.len].ct_eq(&b[..other.len]).into()
     }
 }
 

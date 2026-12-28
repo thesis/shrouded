@@ -100,9 +100,37 @@ impl ProtectedAlloc {
         self.region.begin_read()
     }
 
-    /// Ends a read. The last one to end makes the memory inaccessible.
+    /// Ends a guard's read. The last read to end makes the memory
+    /// inaccessible, unless `expose` was called since the last exclusive
+    /// access.
     pub fn end_read(&self) -> Result<()> {
-        self.region.end_read()
+        self.region.end_read(true)
+    }
+
+    /// Reads the data for a moment, whether or not it is protected, and
+    /// leaves it as protected as it was.
+    ///
+    /// # Panics
+    /// Panics if the memory cannot be made readable.
+    pub fn read(&self) -> Read<'_> {
+        let is_readable = self.begin_read().is_ok();
+        assert!(is_readable, "cannot make protected memory readable");
+        Read(self)
+    }
+
+    /// Returns the data for a plain reference, which may outlive any guard.
+    ///
+    /// # Panics
+    /// Panics if the memory is protected.
+    #[inline]
+    pub fn expose(&self) -> &[u8] {
+        assert!(
+            self.region.expose(),
+            "cannot read protected memory - use expose_guarded() for safe access"
+        );
+        // SAFETY: The memory is readable, and stays so until it is borrowed
+        // exclusively
+        unsafe { self.region.as_slice() }
     }
 
     /// Makes the memory region readable and writable.
@@ -140,6 +168,23 @@ impl ProtectedAlloc {
         zeroize_slice(source);
 
         Ok(())
+    }
+}
+
+/// A short read of a [`ProtectedAlloc`]. See [`ProtectedAlloc::read`].
+pub struct Read<'a>(&'a ProtectedAlloc);
+
+impl core::ops::Deref for Read<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+impl Drop for Read<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.region.end_read(false);
     }
 }
 
