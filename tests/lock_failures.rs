@@ -1,6 +1,10 @@
 //! `lock_failures`, in a process of its own: the test sets the process's
 //! memory lock limit, and any other allocation would change the count.
-#![cfg(all(any(target_os = "linux", target_os = "android"), feature = "mlock"))]
+#![cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    feature = "mlock",
+    feature = "guard-pages"
+))]
 
 use shrouded::{lock_failures, Policy, ShroudBuilder, ShroudError};
 

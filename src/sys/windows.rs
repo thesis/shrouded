@@ -1,8 +1,10 @@
-//! Windows implementation using VirtualAlloc, VirtualLock, and VirtualProtect.
+//! Windows page operations: VirtualAlloc, VirtualLock and VirtualProtect.
+//!
+//! Every `ptr` and `len` here must be page-aligned and lie inside one live
+//! [`reserve`]d range.
 
-use super::{MemoryRegion, Protection};
+use super::Protection;
 use crate::error::{Result, ShroudError};
-use crate::policy::Policy;
 
 use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::System::Memory::{
@@ -11,226 +13,99 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
 
+fn last_error(call: &str) -> String {
+    // SAFETY: GetLastError is safe to call
+    let code = unsafe { GetLastError() };
+    format!("{call} failed: error code {code}")
+}
+
 /// Returns the system page size.
 pub fn page_size() -> usize {
-    unsafe {
-        let mut info: SYSTEM_INFO = core::mem::zeroed();
-        GetSystemInfo(&mut info);
-        info.dwPageSize as usize
+    // SAFETY: SYSTEM_INFO is plain data, valid when zeroed
+    let mut info: SYSTEM_INFO = unsafe { core::mem::zeroed() };
+    // SAFETY: `info` is a live local
+    unsafe { GetSystemInfo(&mut info) };
+    info.dwPageSize as usize
+}
+
+/// Whether pages can lose their lock while they are inaccessible. Windows
+/// cannot lock `PAGE_NOACCESS` pages, and does not say what becomes of a lock
+/// they already have.
+pub const LOSES_LOCKS: bool = true;
+
+/// Maps pages that are readable and writable at once.
+pub fn allocate(len: usize) -> Result<*mut u8> {
+    let kind = MEM_RESERVE | MEM_COMMIT;
+    // SAFETY: A new range at an address the system picks
+    let ptr = unsafe { VirtualAlloc(core::ptr::null(), len, kind, PAGE_READWRITE) };
+    if ptr.is_null() {
+        return Err(ShroudError::AllocationFailed(last_error("VirtualAlloc")));
     }
+    Ok(ptr as *mut u8)
 }
 
-/// Rounds up to the nearest page boundary.
-fn round_up_to_page(size: usize, page_size: usize) -> usize {
-    (size + page_size - 1) & !(page_size - 1)
-}
-
-/// Allocates a protected memory region using VirtualAlloc.
-pub fn allocate(size: usize, policy: Policy) -> Result<MemoryRegion> {
-    allocate_aligned(size, 1, policy)
-}
-
-/// Allocates a protected memory region using VirtualAlloc with the specified alignment.
-///
-/// # Arguments
-/// * `size` - Size of the data region in bytes
-/// * `alignment` - Required alignment in bytes (must be a power of 2 and <= page_size)
-/// * `policy` - Memory protection policy
-pub fn allocate_aligned(size: usize, alignment: usize, policy: Policy) -> Result<MemoryRegion> {
-    let page_sz = page_size();
-
-    // Validate alignment
-    debug_assert!(
-        alignment.is_power_of_two(),
-        "alignment must be a power of 2"
-    );
-    debug_assert!(
-        alignment <= page_sz,
-        "alignment ({}) cannot exceed page size ({})",
-        alignment,
-        page_sz
-    );
-
-    if size == 0 {
-        return Ok(MemoryRegion {
-            ptr: core::ptr::NonNull::dangling().as_ptr(),
-            len: 0,
-            alloc_ptr: core::ptr::NonNull::dangling().as_ptr(),
-            alloc_len: 0,
-            alloc_align: alignment,
-            is_locked: false,
-            has_guard_pages: false,
-            access: super::Access::new(),
-        });
+/// Reserves address space that cannot be read or written until committed.
+pub fn reserve(len: usize) -> Result<*mut u8> {
+    // SAFETY: A new range at an address the system picks
+    let ptr = unsafe { VirtualAlloc(core::ptr::null(), len, MEM_RESERVE, PAGE_NOACCESS) };
+    if ptr.is_null() {
+        return Err(ShroudError::AllocationFailed(last_error("VirtualAlloc")));
     }
-
-    let data_pages = round_up_to_page(size, page_sz);
-
-    // Calculate total allocation size with optional guard pages
-    let use_guard_pages = cfg!(feature = "guard-pages") && policy.protection_enabled();
-    let guard_size = if use_guard_pages { page_sz } else { 0 };
-    let total_size = guard_size
-        .checked_add(data_pages)
-        .and_then(|s| s.checked_add(guard_size))
-        .ok_or_else(|| ShroudError::AllocationFailed("size calculation overflow".to_string()))?;
-
-    // Allocate memory with VirtualAlloc
-    let alloc_ptr = unsafe {
-        VirtualAlloc(
-            core::ptr::null(),
-            total_size,
-            MEM_COMMIT | MEM_RESERVE,
-            PAGE_READWRITE,
-        )
-    };
-
-    if alloc_ptr.is_null() {
-        return Err(ShroudError::AllocationFailed(format!(
-            "VirtualAlloc failed: error code {}",
-            unsafe { GetLastError() }
-        )));
-    }
-
-    let alloc_ptr = alloc_ptr as *mut u8;
-    let data_ptr = unsafe { alloc_ptr.add(guard_size) };
-
-    // Verify alignment - VirtualAlloc returns page-aligned memory, so any alignment <= page_size is satisfied
-    debug_assert!(
-        data_ptr as usize % alignment == 0,
-        "data pointer {:p} is not aligned to {} bytes",
-        data_ptr,
-        alignment
-    );
-
-    // Set up guard pages (PAGE_NOACCESS)
-    let has_guard_pages = if use_guard_pages {
-        let leading_guard_ok = set_protection(alloc_ptr, page_sz, Protection::None).is_ok();
-        let trailing_guard_ptr = unsafe { alloc_ptr.add(guard_size + data_pages) };
-        let trailing_guard_ok =
-            set_protection(trailing_guard_ptr, page_sz, Protection::None).is_ok();
-
-        if policy.is_strict() && (!leading_guard_ok || !trailing_guard_ok) {
-            // Clean up and return error
-            unsafe { VirtualFree(alloc_ptr as *mut _, 0, MEM_RELEASE) };
-            return Err(ShroudError::ProtectFailed(
-                "failed to set up guard pages".to_string(),
-            ));
-        }
-
-        leading_guard_ok && trailing_guard_ok
-    } else {
-        false
-    };
-
-    // Lock memory (VirtualLock)
-    let use_mlock = cfg!(feature = "mlock") && policy.protection_enabled();
-    let is_locked = if use_mlock {
-        let result = unsafe { VirtualLock(data_ptr as *const _, data_pages) };
-        if result != 0 {
-            true
-        } else if policy.is_strict() {
-            // Clean up and return error
-            unsafe { VirtualFree(alloc_ptr as *mut _, 0, MEM_RELEASE) };
-            return Err(ShroudError::LockFailed(format!(
-                "VirtualLock failed: error code {}",
-                unsafe { GetLastError() }
-            )));
-        } else {
-            super::count_lock_failure();
-            false
-        }
-    } else {
-        false
-    };
-
-    Ok(MemoryRegion {
-        ptr: data_ptr,
-        len: size,
-        alloc_ptr,
-        alloc_len: total_size,
-        alloc_align: alignment,
-        is_locked,
-        has_guard_pages,
-        access: super::Access::new(),
-    })
+    Ok(ptr as *mut u8)
 }
 
-/// Sets memory protection on a region.
-fn set_protection(ptr: *mut u8, len: usize, protection: Protection) -> Result<()> {
+/// Makes reserved pages readable and writable. Their contents are zero.
+pub fn commit(ptr: *mut u8, len: usize) -> Result<()> {
+    // SAFETY: The range belongs to the caller
+    let result = unsafe { VirtualAlloc(ptr as *const _, len, MEM_COMMIT, PAGE_READWRITE) };
+    if result.is_null() {
+        return Err(ShroudError::AllocationFailed(last_error("VirtualAlloc")));
+    }
+    Ok(())
+}
+
+/// Frees a whole reserved range.
+pub fn release(ptr: *mut u8, _len: usize) {
+    // SAFETY: `ptr` is the start of a range the caller gives up
+    unsafe { VirtualFree(ptr as *mut _, 0, MEM_RELEASE) };
+}
+
+/// Changes the protection of committed pages.
+pub fn protect(ptr: *mut u8, len: usize, protection: Protection) -> Result<()> {
     let prot = match protection {
         Protection::None => PAGE_NOACCESS,
         Protection::Read => PAGE_READONLY,
         Protection::ReadWrite => PAGE_READWRITE,
     };
-
-    let mut old_protect = 0u32;
-    let result = unsafe { VirtualProtect(ptr as *const _, len, prot, &mut old_protect) };
-
-    if result != 0 {
-        Ok(())
-    } else {
-        Err(ShroudError::ProtectFailed(format!(
-            "VirtualProtect failed: error code {}",
-            unsafe { GetLastError() }
-        )))
+    let mut old = 0u32;
+    // SAFETY: The range belongs to the caller, and `old` is a live local
+    if unsafe { VirtualProtect(ptr as *const _, len, prot, &mut old) } == 0 {
+        return Err(ShroudError::ProtectFailed(last_error("VirtualProtect")));
     }
+    Ok(())
 }
 
-/// Changes memory protection.
-pub fn protect(ptr: *mut u8, len: usize, protection: Protection) -> Result<()> {
-    if len == 0 {
-        return Ok(());
+/// Locks committed pages into RAM.
+pub fn lock(ptr: *mut u8, len: usize) -> Result<()> {
+    // SAFETY: The range belongs to the caller
+    if unsafe { VirtualLock(ptr as *const _, len) } == 0 {
+        return Err(ShroudError::LockFailed(last_error("VirtualLock")));
     }
-
-    // Round up to page boundary for VirtualProtect
-    let page_sz = page_size();
-    let len_rounded = round_up_to_page(len, page_sz);
-
-    set_protection(ptr, len_rounded, protection)
+    Ok(())
 }
 
-/// Unlocks memory (VirtualUnlock).
-pub fn unlock(ptr: *mut u8, len: usize) -> Result<()> {
-    if len == 0 {
-        return Ok(());
-    }
-
-    let result = unsafe { VirtualUnlock(ptr as *const _, len) };
-
-    if result != 0 {
-        Ok(())
-    } else {
-        // VirtualUnlock can fail if the memory wasn't locked, which is OK
-        let error = unsafe { GetLastError() };
-        if error == 158 {
-            // ERROR_NOT_LOCKED
-            Ok(())
-        } else {
-            Err(ShroudError::UnlockFailed(format!(
-                "VirtualUnlock failed: error code {}",
-                error
-            )))
-        }
-    }
+/// Unlocks pages. Locks do not nest: one call undoes any number of them.
+pub fn unlock(ptr: *mut u8, len: usize) {
+    // SAFETY: The range belongs to the caller
+    unsafe { VirtualUnlock(ptr as *const _, len) };
 }
 
-/// Deallocates memory (VirtualFree).
-///
-/// Note: The `_alignment` parameter is unused for VirtualAlloc-based allocation
-/// but included for API consistency with the fallback allocator.
-pub fn deallocate(ptr: *mut u8, _len: usize, _alignment: usize) -> Result<()> {
-    if ptr.is_null() {
-        return Ok(());
-    }
+/// Windows has no other way to write to protected pages.
+pub fn wipe_protected(_ptr: *mut u8, _len: usize) -> bool {
+    false
+}
 
-    let result = unsafe { VirtualFree(ptr as *mut _, 0, MEM_RELEASE) };
-
-    if result != 0 {
-        Ok(())
-    } else {
-        Err(ShroudError::DeallocationFailed(format!(
-            "VirtualFree failed: error code {}",
-            unsafe { GetLastError() }
-        )))
-    }
+/// Windows has no way to keep pages out of a crash dump.
+pub fn exclude_from_dumps(_ptr: *mut u8, _len: usize) -> Result<()> {
+    Ok(())
 }

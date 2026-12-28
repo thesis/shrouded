@@ -96,12 +96,12 @@ impl<T: ?Sized> Drop for ExposeGuardMut<'_, T> {
 
 /// Trait for types that can expose their protected contents as an immutable reference.
 ///
-/// # Why `expose()` is infallible
+/// # Why `expose()` does not return a `Result`
 ///
 /// The `expose()` method returns a direct reference without calling `mprotect()`.
-/// This is intentional: by default, protected memory is allocated with read/write
-/// permissions (PROT_READ | PROT_WRITE). The memory is always accessible unless
-/// you explicitly call `make_inaccessible()` or use `expose_guarded()`.
+/// Protected memory starts out readable and writable, and stays that way until
+/// the first guard from `expose_guarded()` or `expose_guarded_mut()` drops.
+/// After that `expose()` panics, so use one style of access per value.
 ///
 /// This design provides ergonomic access for common cases where you just need
 /// to read the secret value. For maximum security with automatic re-locking,
@@ -112,9 +112,10 @@ pub trait Expose {
 
     /// Exposes the protected data as an immutable reference.
     ///
-    /// This method is infallible because it assumes the memory is already
-    /// accessible (the default state after allocation). It does not call
-    /// `mprotect()` or modify memory permissions.
+    /// It does not call `mprotect()` or modify memory permissions.
+    ///
+    /// # Panics
+    /// Panics if the memory is inaccessible because a guard has dropped.
     ///
     /// For maximum security, prefer [`ExposeGuarded::expose_guarded()`] which
     /// temporarily unlocks memory and automatically re-locks it when done.
@@ -124,6 +125,9 @@ pub trait Expose {
 /// Trait for types that can expose their protected contents as a mutable reference.
 pub trait ExposeMut: Expose {
     /// Exposes the protected data as a mutable reference.
+    ///
+    /// # Panics
+    /// Panics if the memory is inaccessible because a guard has dropped.
     fn expose_mut(&mut self) -> &mut Self::Target;
 }
 
@@ -155,7 +159,16 @@ pub trait ExposeMut: Expose {
 ///   memory, such as a debugger.
 ///
 /// Guards on one value can overlap. The memory becomes inaccessible when the
-/// last one drops.
+/// last one drops. Until the first guard on a new value drops, the memory is
+/// readable.
+///
+/// If the system refuses to make the memory inaccessible, it stays readable and
+/// [`protection_failures`](crate::protection_failures) counts it. This is the
+/// case under every policy, since a drop cannot return an error.
+///
+/// Mixing the two on one value gives up the re-locking: a reference from
+/// `expose()` may outlive a guard, so once it has been called the memory stays
+/// readable until the next `&mut` access.
 pub trait ExposeGuarded: Expose {
     /// Exposes the protected data with a guard that re-locks on drop.
     ///

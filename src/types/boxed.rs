@@ -62,30 +62,25 @@ pub struct Shroud<T: Zeroize> {
 impl<T: Zeroize> Shroud<T> {
     /// Creates a new `Shroud<T>` containing the given value.
     ///
-    /// The value is moved into protected memory. See struct documentation
-    /// for heap limitations.
+    /// The value is moved into protected memory. The caller's copy on the
+    /// stack is not wiped. If this fails, the value is wiped and dropped. See struct documentation for heap limitations.
     pub fn new(value: T) -> Result<Self> {
         Self::new_with_policy(value, Policy::default())
     }
 
     /// Creates a new `Shroud<T>` with a specific policy.
-    pub fn new_with_policy(value: T, policy: Policy) -> Result<Self> {
-        let size = mem::size_of::<T>();
-        let align = mem::align_of::<T>();
-        if size == 0 {
-            return Err(ShroudError::AllocationFailed(
-                "cannot shroud zero-sized types".to_string(),
-            ));
-        }
-
-        let mut alloc = ProtectedAlloc::new_aligned(size, align, policy)?;
-
-        // Copy the value into protected memory
+    pub fn new_with_policy(mut value: T, policy: Policy) -> Result<Self> {
+        let mut alloc = match Self::allocate(policy) {
+            Ok(alloc) => alloc,
+            Err(e) => {
+                value.zeroize();
+                return Err(e);
+            }
+        };
+        // Written from here, with no moves in between that would copy it to
+        // other parts of the stack.
         // SAFETY: alloc is properly sized and aligned for T
-        unsafe {
-            let ptr = alloc.as_mut_slice().as_mut_ptr() as *mut T;
-            ptr.write(value);
-        }
+        unsafe { alloc.as_mut_ptr().cast::<T>().write(value) };
 
         Ok(Self {
             alloc,
@@ -94,10 +89,28 @@ impl<T: Zeroize> Shroud<T> {
         })
     }
 
+    /// Allocates memory for a `T`, without a value in it yet.
+    fn allocate(policy: Policy) -> Result<ProtectedAlloc> {
+        let size = mem::size_of::<T>();
+        if size == 0 {
+            return Err(ShroudError::AllocationFailed(
+                "cannot shroud zero-sized types".to_string(),
+            ));
+        }
+        let mut alloc = ProtectedAlloc::new_aligned(size, mem::align_of::<T>(), policy)?;
+        // A `Cell` or an atomic can change through a shared reference.
+        alloc.allow_writes_while_reading();
+        Ok(alloc)
+    }
+
     /// Creates a new `Shroud<T>` initialized with a closure.
     ///
-    /// This avoids ever having the value on the stack, providing maximum
-    /// security for sensitive data.
+    /// The closure runs once the memory is ready, and does not run if that
+    /// fails. The value it returns still passes through the stack on its way
+    /// into protected memory, and this cannot wipe that copy. To write a
+    /// secret straight into protected memory, use
+    /// [`ShroudedArray::new_with`](crate::ShroudedArray::new_with) or
+    /// [`ShroudedBytes::new_with`](crate::ShroudedBytes::new_with).
     ///
     /// # Example
     ///
@@ -122,23 +135,10 @@ impl<T: Zeroize> Shroud<T> {
     where
         F: FnOnce() -> T,
     {
-        let size = mem::size_of::<T>();
-        let align = mem::align_of::<T>();
-        if size == 0 {
-            return Err(ShroudError::AllocationFailed(
-                "cannot shroud zero-sized types".to_string(),
-            ));
-        }
-
-        let mut alloc = ProtectedAlloc::new_aligned(size, align, policy)?;
-
-        // Initialize the value directly in protected memory
-        // This minimizes the time the value exists on the stack
+        let mut alloc = Self::allocate(policy)?;
         let value = f();
-        unsafe {
-            let ptr = alloc.as_mut_slice().as_mut_ptr() as *mut T;
-            ptr.write(value);
-        }
+        // SAFETY: alloc is properly sized and aligned for T
+        unsafe { alloc.as_mut_ptr().cast::<T>().write(value) };
 
         Ok(Self {
             alloc,
@@ -160,11 +160,16 @@ impl<T: Zeroize> Shroud<T> {
     /// or non-trivial representations, use the `PartialEq` implementation instead.
     ///
     /// # Warning
-    /// This compares raw bytes and may not be appropriate for types with padding
-    /// bytes or platform-dependent representations.
+    /// This must not be used for a type with padding. Padding bytes are not
+    /// initialized, so equal values can compare as different, and reading them
+    /// is undefined behavior.
+    #[deprecated(
+        since = "0.2.3",
+        note = "unsound for a type with padding; compare the bytes of its fields instead"
+    )]
     pub fn ct_eq(&self, other: &Self) -> subtle::Choice {
         use subtle::ConstantTimeEq;
-        self.alloc.as_slice().ct_eq(other.alloc.as_slice())
+        self.alloc.read().ct_eq(&other.alloc.read())
     }
 }
 
@@ -174,7 +179,7 @@ impl<T: Zeroize> Expose for Shroud<T> {
     #[inline]
     fn expose(&self) -> &T {
         // SAFETY: The memory was properly initialized with a T value
-        unsafe { &*(self.alloc.as_slice().as_ptr() as *const T) }
+        unsafe { &*self.alloc.expose_ptr().cast::<T>() }
     }
 }
 
@@ -182,7 +187,7 @@ impl<T: Zeroize> ExposeMut for Shroud<T> {
     #[inline]
     fn expose_mut(&mut self) -> &mut T {
         // SAFETY: The memory was properly initialized with a T value
-        unsafe { &mut *(self.alloc.as_mut_slice().as_mut_ptr() as *mut T) }
+        unsafe { &mut *self.alloc.as_mut_ptr().cast::<T>() }
     }
 }
 
@@ -192,14 +197,14 @@ impl<T: Zeroize> ExposeGuarded for Shroud<T> {
             self.alloc.begin_read()?;
             let alloc_ref = &self.alloc;
             // SAFETY: The memory was properly initialized with a T value
-            let value_ref = unsafe { &*(self.alloc.as_slice().as_ptr() as *const T) };
+            let value_ref = unsafe { &*self.alloc.as_ptr().cast::<T>() };
 
             Ok(ExposeGuard::new(value_ref, move || {
-                let _ = alloc_ref.end_read();
+                alloc_ref.end_read();
             }))
         } else {
             // SAFETY: The memory was properly initialized with a T value
-            let value_ref = unsafe { &*(self.alloc.as_slice().as_ptr() as *const T) };
+            let value_ref = unsafe { &*self.alloc.as_ptr().cast::<T>() };
             Ok(ExposeGuard::unguarded(value_ref))
         }
     }
@@ -208,20 +213,15 @@ impl<T: Zeroize> ExposeGuarded for Shroud<T> {
 impl<T: Zeroize> ExposeGuardedMut for Shroud<T> {
     fn expose_guarded_mut(&mut self) -> Result<ExposeGuardMut<'_, T>> {
         if self.policy.protection_enabled() {
-            self.alloc.make_writable()?;
-            let alloc_ptr = &self.alloc as *const ProtectedAlloc;
-            // SAFETY: The memory was properly initialized with a T value
-            let value_ref = unsafe { &mut *(self.alloc.as_mut_slice().as_mut_ptr() as *mut T) };
+            let (data, relock) = self.alloc.write_guarded()?;
+            // SAFETY: The memory holds an initialized T, and is valid while
+            // the guard borrows `self`
+            let value_ref = unsafe { &mut *data.cast::<T>() };
 
-            Ok(ExposeGuardMut::new(value_ref, move || {
-                // SAFETY: The guard holds a mutable borrow of self, so alloc is still alive
-                unsafe {
-                    let _ = (*alloc_ptr).make_inaccessible();
-                }
-            }))
+            Ok(ExposeGuardMut::new(value_ref, relock))
         } else {
             // SAFETY: The memory was properly initialized with a T value
-            let value_ref = unsafe { &mut *(self.alloc.as_mut_slice().as_mut_ptr() as *mut T) };
+            let value_ref = unsafe { &mut *self.alloc.as_mut_ptr().cast::<T>() };
             Ok(ExposeGuardMut::unguarded(value_ref))
         }
     }
@@ -231,13 +231,16 @@ impl<T: Zeroize> Drop for Shroud<T> {
     fn drop(&mut self) {
         // Guarded access leaves the memory inaccessible.
         if self.alloc.make_writable().is_err() {
+            if mem::needs_drop::<T>() {
+                self.alloc.set_wipe_incomplete();
+            }
             return;
         }
         // Wipe the value, then drop it to free anything it owns. The
         // ProtectedAlloc wipes the raw bytes after this.
         // SAFETY: The memory contains a valid T value, which is not used again
         unsafe {
-            let ptr = self.alloc.as_mut_slice().as_mut_ptr() as *mut T;
+            let ptr = self.alloc.as_mut_ptr().cast::<T>();
             (*ptr).zeroize();
             core::ptr::drop_in_place(ptr);
         }
@@ -257,9 +260,19 @@ impl<T: Zeroize> fmt::Debug for Shroud<T> {
 // Explicitly do NOT implement Clone - cloning secrets should be deliberate
 // Explicitly do NOT implement Display - force users to use .expose()
 
+/// Compares the values with `T`'s own `PartialEq`, which is usually not
+/// constant-time.
 impl<T: Zeroize + PartialEq> PartialEq for Shroud<T> {
     fn eq(&self, other: &Self) -> bool {
-        self.expose() == other.expose()
+        let _reads = (self.alloc.read(), other.alloc.read());
+        // SAFETY: Both hold an initialized T, readable while `_reads` lives
+        let (a, b) = unsafe {
+            (
+                &*self.alloc.as_ptr().cast::<T>(),
+                &*other.alloc.as_ptr().cast::<T>(),
+            )
+        };
+        a == b
     }
 }
 

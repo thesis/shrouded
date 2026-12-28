@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   pull_request:
+  # The release workflow runs these jobs before it publishes.
+  workflow_call:
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -12,8 +17,8 @@ jobs:
   fmt:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt
       - run: cargo fmt --check
@@ -21,17 +26,17 @@ jobs:
   prettier:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - run: npx prettier@latest --check "**/*.md"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: npx --yes prettier@3.10.3 --check "**/*.md"
 
   clippy:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo clippy --all-features -- -D warnings
 
   test:
@@ -40,45 +45,88 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --all-features
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo test --all-features --no-fail-fast
+      # Without debug assertions and overflow checks, as most users build it.
+      - run: cargo test --all-features --no-fail-fast --release
+
+  # Policy::Strict refuses to work without these features.
+  test-features:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        features: ["", mlock, guard-pages]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # Without the dev-dependencies, which can turn on features this needs.
+      - run: cargo check --no-default-features --features "${{ matrix.features }}"
+      - run: cargo check --no-default-features --features "${{ matrix.features }}" --features serde,sha1,sha2
+      - run: cargo test --no-default-features --features "${{ matrix.features }}" --lib --tests
+
+  wasm-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo build --target wasm32-unknown-unknown --all-features
+
+  # Checks the unsafe code, with heap memory in place of the system calls.
+  miri:
+    runs-on: ubuntu-latest
+    env:
+      # Some tests leak guards on purpose.
+      MIRIFLAGS: -Zmiri-disable-isolation -Zmiri-ignore-leaks
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: nightly-2026-12-04
+          components: miri
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo miri test --all-features --lib -- --skip hasher --skip sha --skip large
+      - run: cargo miri test --all-features --test drop --test guards
 
   msrv:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.77
-      - uses: taiki-e/install-action@cargo-hack
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@de42837d9017dc9e48081e72fcb8c9c1979155d5 # 1.77
+      - uses: taiki-e/install-action@bd4bb1cc8f765a1418afa640988874702f585b9c # cargo-hack
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo hack check --all-features --no-dev-deps
 
   deny:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
 
   android-build:
     runs-on: ubuntu-latest
     env:
       CARGO_NDK_PLATFORM: "21"
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: >-
             aarch64-linux-android
             armv7-linux-androideabi
             x86_64-linux-android
             i686-linux-android
-      - uses: android-actions/setup-android@v3
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
         with:
           # Without the default "tools", which the SDK no longer has.
           packages: platform-tools
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo install cargo-ndk
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo install cargo-ndk --version 4.1.2 --locked
       - run: cargo ndk -t arm64-v8a build --all-features
       - run: cargo ndk -t armeabi-v7a build --all-features
       - run: cargo ndk -t x86_64 build --all-features
@@ -86,10 +134,20 @@ jobs:
 
   ci-pass:
     if: always()
-    needs: [fmt, prettier, clippy, test, msrv, deny, android-build]
+    needs:
+      - fmt
+      - prettier
+      - clippy
+      - test
+      - test-features
+      - wasm-build
+      - miri
+      - msrv
+      - deny
+      - android-build
     runs-on: ubuntu-latest
     steps:
       - name: Decide whether all jobs passed
-        uses: re-actors/alls-green@release/v1
+        uses: re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35 # release/v1
         with:
           jobs: ${{ toJSON(needs) }}

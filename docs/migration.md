@@ -37,7 +37,8 @@ let value: &str = password.expose();
 
 - **Fallible constructors.** `ShroudedString::new()` returns `Result` because
   memory protection (mlock, guard pages) can fail. `Secret::new()` is
-  infallible.
+  infallible. Handle the error: turning it into an empty value with `.ok()` can
+  lose the secret.
 - **No Serialize.** secrecy allows opt-in serialization via
   `SerializableSecret`. shrouded has no `Serialize` impl at all — call
   `.expose()` and serialize the inner value explicitly.
@@ -98,8 +99,6 @@ let data: &[u8] = secret.expose();
 - **Automatic lifecycle.** shrouded manages alloc, mlock, guard pages, zeroize,
   munlock, and free as a single unit. memsec requires you to call each step
   manually.
-- **No libsodium.** shrouded calls OS APIs (mlock, mprotect, VirtualLock)
-  directly. memsec depends on libsodium on some platforms.
 - **Policy control.** `Policy::Strict` turns protection failures into errors.
   `Policy::BestEffort` (default) falls back gracefully. memsec operations return
   `Option` or `bool` with no configurable behavior.

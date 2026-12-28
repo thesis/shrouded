@@ -52,8 +52,8 @@
 //! - `Strict`: Require all protection to succeed, error on failure
 //! - `Disabled`: Skip protection (still zeroizes on drop)
 //!
-//! [`lock_failures`] counts the allocations `BestEffort` made that the
-//! system refused to lock.
+//! [`protection_failures`] counts the protections that the system refused and
+//! `BestEffort` went without.
 //!
 //! ```
 //! use shrouded::{ShroudBuilder, Policy};
@@ -77,7 +77,10 @@
 //! ## Security Considerations
 //!
 //! - Secrets are protected from being swapped to disk
-//! - Guard pages help detect buffer overflows
+//! - Guard pages stop an overflow that runs past the last page of a secret. One
+//!   that ends within the page goes unnoticed.
+//! - A child made with `fork` gets its own copy of every secret, which is not
+//!   locked into RAM. Dropping the secret in the parent does not wipe it.
 //! - Debug output shows `[REDACTED]` instead of secret data
 //! - No `Display` impl - must explicitly call `.expose()`
 //! - No `Clone` impl - must explicitly call `.try_clone()`
@@ -98,7 +101,7 @@ pub mod serde;
 pub use builder::ShroudBuilder;
 pub use error::{Result, ShroudError};
 pub use policy::Policy;
-pub use sys::lock_failures;
+pub use sys::{lock_failures, protection_failures, ProtectionFailures};
 pub use traits::{Expose, ExposeGuard, ExposeGuardMut, ExposeGuarded, ExposeGuardedMut, ExposeMut};
 pub use types::{Shroud, ShroudedArray, ShroudedBytes, ShroudedString};
 
@@ -344,27 +347,14 @@ mod tests {
     // ============================================================
 
     #[test]
-    fn test_strict_policy_allocates_successfully() {
-        // Basic allocation should succeed with strict policy
+    fn test_strict_policy_needs_every_protection() {
         let result = ShroudBuilder::new()
             .policy(Policy::Strict)
             .build_string("strict_test".to_string());
-
-        // This may fail on some systems due to mlock limits, which is expected
-        // The important thing is it doesn't panic
-        match result {
-            Ok(secret) => assert_eq!(secret.expose(), "strict_test"),
-            Err(e) => {
-                // Expected errors: LockFailed (mlock limit), ProtectFailed
-                let err_str = format!("{:?}", e);
-                assert!(
-                    err_str.contains("Lock")
-                        || err_str.contains("Protect")
-                        || err_str.contains("Allocation"),
-                    "unexpected error: {}",
-                    err_str
-                );
-            }
+        if cfg!(all(feature = "mlock", feature = "guard-pages")) {
+            assert_eq!(result.unwrap().expose(), "strict_test");
+        } else {
+            assert!(matches!(result, Err(ShroudError::Unsupported(_))));
         }
     }
 

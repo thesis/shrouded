@@ -4,13 +4,23 @@
 //! Note that `Serialize` is intentionally NOT implemented to prevent
 //! accidental serialization of secrets.
 //!
+//! # What stays unprotected
+//!
+//! The input is not wiped, and neither is any buffer the format keeps, such as
+//! the one `serde_json` unescapes strings into. An error from the format itself
+//! can quote the input: `toml` prints the whole line. Do not log such errors.
+//!
+//! These use the default [`Policy`](crate::Policy). To choose another,
+//! deserialize the value some other way and use
+//! [`ShroudBuilder`](crate::ShroudBuilder).
+//!
 //! # Features
 //!
 //! Enable the `serde` feature to use these implementations:
 //!
 //! ```toml
 //! [dependencies]
-//! shrouded = { version = "0.1", features = ["serde"] }
+//! shrouded = { version = "0.2", features = ["serde"] }
 //! ```
 //!
 //! # Example
@@ -26,8 +36,30 @@
 //! }
 //! ```
 
+use crate::alloc::zeroize_slice;
+use crate::error::ShroudError;
 use crate::types::{ShroudedBytes, ShroudedString};
 use serde::de::{self, Deserialize, Deserializer, Visitor};
+use zeroize::Zeroize;
+
+fn failed<E: de::Error>(kind: &str, e: ShroudError) -> E {
+    E::custom(format!("failed to create {kind}: {e}"))
+}
+
+/// Replaces an error that quotes the value, as serde's own do for a secret of
+/// the wrong type, such as a PIN with no quotes around it.
+fn without_value<E: de::Error>(e: E) -> E {
+    let mut message = e.to_string();
+    let quotes_value = ["invalid type", "invalid value"]
+        .iter()
+        .any(|start| message.contains(start));
+    message.zeroize();
+    if quotes_value {
+        E::custom("invalid type for a secret, expected a string")
+    } else {
+        e
+    }
+}
 
 /// Deserializes a `ShroudedString` from a string value.
 ///
@@ -49,12 +81,21 @@ where
         where
             E: de::Error,
         {
-            ShroudedString::new(v.to_string())
-                .map_err(|e| E::custom(format!("failed to create ShroudedString: {}", e)))
+            ShroudedString::from_str(v).map_err(|e| failed("ShroudedString", e))
+        }
+
+        // The default would free the string without wiping it.
+        fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            ShroudedString::new(v).map_err(|e| failed("ShroudedString", e))
         }
     }
 
-    deserializer.deserialize_str(StringVisitor)
+    deserializer
+        .deserialize_str(StringVisitor)
+        .map_err(without_value)
 }
 
 /// Deserializes a `ShroudedBytes` from a string (for JSON compatibility).
@@ -77,23 +118,39 @@ where
         where
             E: de::Error,
         {
-            let mut data = v.as_bytes().to_vec();
-            ShroudedBytes::from_slice(&mut data)
-                .map_err(|e| E::custom(format!("failed to create ShroudedBytes: {}", e)))
+            self.visit_bytes(v.as_bytes())
+        }
+
+        // The defaults for these two would free the data without wiping it.
+        fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            self.visit_byte_buf(v.into_bytes())
+        }
+
+        fn visit_byte_buf<E>(self, mut v: Vec<u8>) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            let result = self.visit_bytes(&v);
+            zeroize_slice(&mut v);
+            result
         }
 
         fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E>
         where
             E: de::Error,
         {
-            let mut data = v.to_vec();
-            ShroudedBytes::from_slice(&mut data)
-                .map_err(|e| E::custom(format!("failed to create ShroudedBytes: {}", e)))
+            ShroudedBytes::new_with(v.len(), |data| data.copy_from_slice(v))
+                .map_err(|e| failed("ShroudedBytes", e))
         }
     }
 
     // Use deserialize_str for JSON compatibility (JSON doesn't have native bytes)
-    deserializer.deserialize_str(BytesVisitor)
+    deserializer
+        .deserialize_str(BytesVisitor)
+        .map_err(without_value)
 }
 
 impl<'de> Deserialize<'de> for ShroudedString {
@@ -149,5 +206,38 @@ mod tests {
         let json = r#"{"api_key": "sk_test_123"}"#;
         let config: TestConfig = serde_json::from_str(json).unwrap();
         assert_eq!(config.api_key.expose(), "sk_test_123");
+    }
+
+    #[test]
+    fn test_errors_do_not_quote_the_secret() {
+        for json in ["90210", "-90210", "90210.5", "[90210]", "{\"k\": 90210}"] {
+            let errors = [
+                serde_json::from_str::<ShroudedString>(json)
+                    .unwrap_err()
+                    .to_string(),
+                serde_json::from_str::<ShroudedBytes>(json)
+                    .unwrap_err()
+                    .to_string(),
+            ];
+            for error in errors {
+                assert!(!error.contains("90210"), "{error}");
+                assert!(error.contains("expected a string"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_other_errors_are_kept() {
+        let error = serde_json::from_str::<ShroudedString>("\"abc").unwrap_err();
+        assert!(error.is_eof());
+    }
+
+    #[test]
+    fn test_owned_values() {
+        use de::value::{Error, StringDeserializer};
+        use de::IntoDeserializer;
+        let owned = || -> StringDeserializer<Error> { "hunter2".to_string().into_deserializer() };
+        assert_eq!(deserialize_string(owned()).unwrap().expose(), "hunter2");
+        assert_eq!(deserialize_bytes(owned()).unwrap().expose(), b"hunter2");
     }
 }

@@ -1,7 +1,30 @@
 #!/bin/sh
+# Formats the Rust and Markdown files in this commit. If that changes any, it
+# stops the commit so that you can look at them. It never stages anything.
 set -e
 
-cargo fmt --all
-git add -u '*.rs'
-npx prettier --write '**/*.md'
-git add -u '*.md'
+staged() {
+    git diff --cached --name-only --diff-filter=ACMR -- "$1"
+}
+
+# The lists are split into words on purpose: no file here has a space.
+rust=$(staged '*.rs')
+markdown=$(staged '*.md')
+is_formatted=true
+
+if [ -n "$rust" ] && ! rustfmt --edition 2021 --check $rust >/dev/null; then
+    rustfmt --edition 2021 $rust
+    is_formatted=false
+fi
+if [ -n "$markdown" ]; then
+    prettier="npx --yes prettier@3.10.3"
+    if ! $prettier --check $markdown >/dev/null 2>&1; then
+        $prettier --write $markdown
+        is_formatted=false
+    fi
+fi
+
+if ! $is_formatted; then
+    echo "pre-commit: formatted some files. Commit again to include that." >&2
+    exit 1
+fi

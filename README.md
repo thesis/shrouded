@@ -20,10 +20,10 @@ Types and utilities for storing secrets in protected memory that is:
 - **Locked to RAM** (`mlock`/`VirtualLock`) to prevent swapping to disk.
   - _Why?_ See the
     [KeePass password dump (2023)](https://github.com/vdohney/keepass-password-dumper).
-- **Guard-paged** to catch buffer overflows/underflows.
+- **Guard-paged** to stop overflows that run off the end of a secret's pages.
   - _Why?_ See [Heartbleed (2014)](https://www.heartbleed.com/) and
     [Cloudbleed (2017)](https://blog.cloudflare.com/quantifying-the-impact-of-cloudbleed/)
-- **Excluded from core dumps** to avoid writes to disk.
+- **Excluded from core dumps** on Linux and Android, to avoid writes to disk.
   - _Why?_ See
     [Storm-0558 (2023)](https://msrc.microsoft.com/blog/2023/09/results-of-major-technical-investigations-for-storm-0558-key-acquisition/)
     and [Bitcoin Core (2019)](https://github.com/bitcoin/bitcoin/pull/15600).
@@ -84,9 +84,10 @@ let nonce: ShroudedArray<12> = ShroudedArray::new_with(|buf| {
 ### What this library aims to protect against
 
 - **Swap attacks**: Secrets locked to RAM cannot be swapped to disk
-- **Core dump leaks**: Secrets excluded from core dumps on Linux
-- **Buffer overflows**: Guard pages cause immediate crash on out-of-bounds
-  access
+- **Core dump leaks**: Secrets excluded from core dumps on Linux and Android
+- **Buffer overflows**: Guard pages crash the process when an access runs past
+  the first or last page of a secret. A secret starts at the beginning of a
+  page, so an overrun that stays within its last page goes unnoticed
 - **Memory remnants**: Volatile zeroization prevents optimizer from eliding
   cleanup
 - **Accidental logging**: Debug output shows `[REDACTED]`
@@ -99,6 +100,14 @@ let nonce: ShroudedArray<12> = ShroudedArray::new_with(|buf| {
 - **Side channels**: Timing attacks, speculative execution, etc.
 - **Heap remnants**: For heap types like `Vec`, consider using `ShroudedBytes`
   directly
+- **Stack remnants**: A value passed to `Shroud::new` or
+  `ShroudedArray::from_array` crosses the stack, and so does what
+  `Shroud::new_with` returns. `ShroudedArray::new_with` and
+  `ShroudedBytes::new_with` write straight into protected memory
+- **Forked children**: After `fork`, the child has its own copy of every secret,
+  and that copy is not locked into RAM. Wiping the secret in the parent does not
+  wipe it. Do not use a secret in the child if another thread may have held a
+  guard on it during the fork: that can hang. Dropping it is safe
 
 ## Features
 
@@ -121,12 +130,20 @@ let nonce: ShroudedArray<12> = ShroudedArray::new_with(|buf| {
 | Windows    | ✓            | ✓     | ✓           | ✗                                                                           |                                     |
 | WASM/Other | ✓            | ✗     | ✗           | ✗                                                                           |                                     |
 
+`Policy::Strict` returns an error where the platform has no `mlock` or guard
+pages, or where the `mlock` or `guard-pages` feature is off. It accepts the lack
+of core dump exclusion on macOS and Windows.
+
+**Windows notes:** Windows cannot lock pages that are inaccessible, and does not
+document whether pages keep a lock they already have. `shrouded` locks a secret
+again each time a guard opens it, but a secret may be unlocked between guards.
+
 **Android notes:** Android uses the Linux kernel, so all primitives work. The
 main constraint is `RLIMIT_MEMLOCK`, which is typically 64 KB on stock devices.
 `mlock` will succeed for small secrets (keys, passwords) but fail once the limit
 is reached. The `BestEffort` policy handles this gracefully: it prints a message
-in debug builds, and `shrouded::lock_failures()` returns how many allocations
-stayed unlocked. Notably on Android, because
+in debug builds, and `shrouded::protection_failures()` returns how many secrets
+went without each protection. Notably on Android, because
 [`mlock` prevents paging to swap](https://man7.org/linux/man-pages/man2/mlock.2.html)
 and Android's compressed RAM
 ([zRAM](https://docs.kernel.org/admin-guide/blockdev/zram.html)) is implemented
@@ -136,18 +153,18 @@ as a swap device, mlocked pages cannot be compressed.
 
 | Feature                           | shrouded    | secrecy            | memsec | secstr        |
 | --------------------------------- | ----------- | ------------------ | ------ | ------------- |
-| Zeroize on drop                   | yes         | yes                | yes    | yes           |
-| `mlock`                           | yes         | no                 | yes    | yes           |
+| Zeroize on drop                   | yes         | yes                | manual | yes           |
+| `mlock`                           | yes         | no                 | yes    | Unix only     |
 | Guard pages                       | yes         | no                 | yes    | no            |
-| `mprotect` (re-lock after access) | yes         | no                 | no     | no            |
-| Core dump exclusion               | yes         | no                 | no     | yes           |
+| `mprotect` (re-lock after access) | yes         | no                 | manual | no            |
+| Core dump exclusion               | Linux       | no                 | Linux  | Linux         |
 | Expose-style API                  | `.expose()` | `.expose_secret()` | —      | `.unsecure()` |
 | Policy control                    | yes         | no                 | no     | no            |
-| Debug redaction                   | yes         | yes                | no     | no            |
+| Debug redaction                   | yes         | yes                | N/A    | yes           |
 | No implicit `Serialize`           | yes         | yes                | N/A    | N/A           |
 | Optional serde                    | deser only  | ser + deser        | no     | ser + deser   |
-| Fixed-size array type             | yes         | no                 | yes    | no            |
-| Windows support                   | yes         | yes                | no     | yes           |
+| Fixed-size array type             | yes         | no                 | no     | no            |
+| Windows support                   | yes         | yes                | yes    | no `mlock`    |
 
 Migrating from another crate? See the [migration guide](docs/migration.md).
 
@@ -159,12 +176,27 @@ significantly slower than a normal heap allocation. With guard pages enabled, a
 single-byte secret occupies at least 3 memory pages (~12KB on most systems).
 
 This also affects `mlock` budgets. The kernel limits locked memory per process
-([`RLIMIT_MEMLOCK`](https://www.rdocumentation.org/packages/RAppArmor/versions/0.8.3/topics/rlimit_memlock),
-often 64–256KB by default), and each secret locks at least one whole page. Guard
-pages are not locked, so they only count against the limit in a process that has
-called `mlockall(MCL_FUTURE)`. `expose_guarded()` adds two `mprotect` syscalls
-per access; `expose()` avoids this at the cost of keeping memory readable
-between accesses.
+([`RLIMIT_MEMLOCK`](https://man7.org/linux/man-pages/man2/getrlimit.2.html)),
+and each secret locks at least one whole page. With 4 KiB pages, that allows:
+
+| Limit                                          | Secrets |
+| ---------------------------------------------- | ------- |
+| 64 KiB (Linux 5.15 and older, stock Android)   | 16      |
+| 8 MiB (Linux 5.16 and newer, systemd services) | 2,048   |
+
+Some distributions raise the limit. Guard pages are not locked, so they only
+count against it in a process that has called `mlockall(MCL_FUTURE)`. There,
+each secret takes three pages.
+
+Linux also limits how many memory maps a process has (`vm.max_map_count`, 65,530
+by default). Each secret takes about two, so that runs out at about 32,000
+secrets. Past either limit, `BestEffort` goes on with less protection, and
+`shrouded::protection_failures()` counts what is missing. If there is no memory
+at all, creating a secret returns an error. **Handle that error.** Turning it
+into an empty value with `.ok()` can lose the secret for good.
+
+`expose_guarded()` adds two `mprotect` syscalls per access; `expose()` avoids
+this at the cost of keeping memory readable between accesses.
 
 We believe these costs are worthwhile in the typical case, handling a handful of
 API keys or passwords. If you're handling many secrets concurrently, though, or
@@ -183,9 +215,10 @@ Some behaviors may be surprising if you're used to standard Rust types:
    accidental serialization of secrets.
 
 3. **`expose()` vs `expose_guarded()` - why one is fallible**:
-   - `expose()` is **infallible** because it returns a direct reference without
-     changing memory permissions. Memory is allocated with read/write access by
-     default.
+   - `expose()` returns a direct reference without changing memory permissions.
+     Memory is allocated with read/write access by default. Once a guard has
+     dropped, the memory is inaccessible and `expose()` **panics**, so use one
+     style of access per value.
 
    - `expose_guarded()` **returns `Result`** because it must call
      [`mprotect()`](https://man7.org/linux/man-pages/man2/mprotect.2.html) to
@@ -205,9 +238,13 @@ Some behaviors may be surprising if you're used to standard Rust types:
    Use `expose()` for convenience; use `expose_guarded()` for maximum security
    when you want memory inaccessible except during brief access windows. Guards
    on one value can overlap: the memory is re-locked when the last one drops.
+   Calling `expose()` on a value stops guards from re-locking it until the next
+   `&mut` access, because that reference may still be in use.
 
-4. **Constant-time comparison**: `PartialEq` uses constant-time comparison to
-   prevent timing attacks. Comparing two `ShroudedString` values is safe.
+4. **Constant-time comparison**: `PartialEq` on `ShroudedString`,
+   `ShroudedBytes` and `ShroudedArray` takes the same time wherever the contents
+   differ. It returns early if the lengths differ. `Shroud<T>` uses `T`'s own
+   `PartialEq`, which is usually not constant-time.
 
 5. **`try_clone()` allocates new protected memory**: Each clone gets its own
    mlock'd region with guard pages. This is intentional for security but has
@@ -215,7 +252,8 @@ Some behaviors may be surprising if you're used to standard Rust types:
 
 6. **Source data is zeroized**: When creating a `ShroudedString` from a
    `String`, the original `String` is zeroized. The data now lives only in
-   protected memory.
+   protected memory. `ShroudedString::from_str` and `Deserialize` cannot wipe
+   what they copy from.
 
 ## License
 
@@ -236,5 +274,6 @@ Consider installing the commit hooks before your first commit:
 git config core.hooksPath .githooks
 ```
 
-The pre-commit hook runs `cargo fmt` and `prettier` on Markdown files. You'll
-need [Node.js](https://nodejs.org) available for the latter.
+The pre-commit hook formats the Rust and Markdown files in the commit. If that
+changes any, it stops so that you can commit again. The Markdown part needs
+[Node.js](https://nodejs.org).
