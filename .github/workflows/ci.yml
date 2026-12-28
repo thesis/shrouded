@@ -49,7 +49,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo test --all-features --no-fail-fast
-      # The same code with crash checks off, as most users build it.
+      # Without debug assertions and overflow checks, as most users build it.
       - run: cargo test --all-features --no-fail-fast --release
 
   # Policy::Strict refuses to work without these features.
