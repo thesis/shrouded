@@ -274,6 +274,6 @@ Consider installing the commit hooks before your first commit:
 git config core.hooksPath .githooks
 ```
 
-The pre-commit hook formats the Rust and Markdown files in the commit, and stops
-it if that changes any, so that you can commit again. You'll need
-[Node.js](https://nodejs.org) available for the latter.
+The pre-commit hook formats the Rust and Markdown files in the commit. If that
+changes any, it stops so that you can commit again. The Markdown part needs
+[Node.js](https://nodejs.org).
