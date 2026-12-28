@@ -41,6 +41,8 @@ thread_local! {
     /// protection, and how many children did so cleanly.
     static FORK_WITH: Cell<*const Shroud<[u8; 32]>> = const { Cell::new(std::ptr::null()) };
     static CLEAN_CHILDREN: Cell<usize> = const { Cell::new(0) };
+    /// How many more maps the system allows, if there is a limit.
+    static MAPS_LEFT: Cell<Option<usize>> = const { Cell::new(None) };
     /// Bytes mapped less bytes unmapped.
     static MAPPED: Cell<isize> = const { Cell::new(0) };
     /// Whether to look for `NEEDLE` in freed heap memory, and if it was there.
@@ -122,6 +124,12 @@ pub unsafe extern "C" fn mmap(
     file: c_int,
     offset: libc::off_t,
 ) -> *mut c_void {
+    let maps_left = MAPS_LEFT.try_with(Cell::get).unwrap_or(None);
+    if maps_left == Some(0) {
+        *libc::__errno_location() = libc::ENOMEM;
+        return libc::MAP_FAILED;
+    }
+    let _ = MAPS_LEFT.try_with(|n| n.set(maps_left.map(|left| left - 1)));
     let _ = MAPPED.try_with(|n| n.set(n.get() + len as isize));
     libc::syscall(
         libc::SYS_mmap,
@@ -138,6 +146,7 @@ pub unsafe extern "C" fn mmap(
 /// See `mlock`.
 #[no_mangle]
 pub unsafe extern "C" fn munmap(ptr: *mut c_void, len: size_t) -> c_int {
+    let _ = MAPS_LEFT.try_with(|n| n.set(n.get().map(|left| left + 1)));
     let _ = MAPPED.try_with(|n| n.set(n.get() - len as isize));
     let _ = WATCHED.try_with(|w| {
         let (first, last) = w.get();
@@ -392,6 +401,29 @@ fn best_effort_goes_on_and_counts_what_is_missing() {
     check(Call::ExcludeFromDumps, |f| f.dump_exclusion);
     check(Call::MakeWritable, |f| f.guard_pages);
     assert_eq!(MAPPED.with(Cell::get), mapped);
+}
+
+#[test]
+fn best_effort_leaves_the_last_map_to_the_process() {
+    let _turn = take_turn();
+    let before = protection_failures();
+    let mapped = MAPPED.with(Cell::get);
+    // Opening the pages between two guards fails, as it does at the limit.
+    let build = |maps_left| {
+        MAPS_LEFT.with(|n| n.set(Some(maps_left)));
+        let secret = while_failing(Call::MakeWritable, || key(Policy::BestEffort));
+        (secret, MAPS_LEFT.with(Cell::take))
+    };
+
+    let (secret, left) = build(1);
+    assert!(matches!(secret, Err(ShroudError::AllocationFailed(_))));
+    assert_eq!(left, Some(1));
+    assert_eq!(MAPPED.with(Cell::get), mapped);
+    assert_eq!(protection_failures(), before);
+
+    let (secret, left) = build(2);
+    assert_eq!(secret.unwrap().expose(), &[7; 32]);
+    assert_eq!(left, Some(1));
 }
 
 #[test]

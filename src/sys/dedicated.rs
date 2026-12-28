@@ -24,6 +24,10 @@ impl Dedicated {
             Err(e) if has_guards && !policy.is_strict() => {
                 // Near a limit there may still be room for the value alone.
                 let pages = Self::map(size, false, policy)?;
+                // Do not take the last map that the system allows. Every other
+                // allocation in the process would fail until it is freed.
+                let page = platform::page_size();
+                platform::release(platform::reserve(page)?, page);
                 report(
                     &FAILURES.guard_pages,
                     format_args!("{e}, continuing without guard pages"),
