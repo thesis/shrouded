@@ -1,7 +1,28 @@
 #!/bin/sh
+# Formats the Rust and Markdown files in this commit, and adds nothing else.
 set -e
 
-cargo fmt --all
-git add -u '*.rs'
-npx prettier --write '**/*.md'
-git add -u '*.md'
+staged() {
+    git diff --cached --name-only --diff-filter=ACMR -- "$1"
+}
+
+rust=$(staged '*.rs')
+markdown=$(staged '*.md')
+
+# Adding a formatted file would add its unstaged changes too.
+for file in $rust $markdown; do
+    if ! git diff --quiet -- "$file"; then
+        echo "pre-commit: $file has unstaged changes. Stage them or set them aside." >&2
+        exit 1
+    fi
+done
+
+# The lists are split into words on purpose: no file here has a space.
+if [ -n "$rust" ]; then
+    rustfmt --edition 2021 $rust
+    git add -- $rust
+fi
+if [ -n "$markdown" ]; then
+    npx --yes prettier@3.10.3 --write $markdown
+    git add -- $markdown
+fi
