@@ -9,6 +9,10 @@ use shrouded::{
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Barrier;
 
+/// How often threads repeat an access to race each other. Miri is slow, and
+/// finds a race without the luck.
+const ROUNDS: usize = if cfg!(miri) { 20 } else { 5_000 };
+
 #[test]
 fn a_shroud_drops_after_guarded_access() {
     let mut secret = Shroud::new([7u8; 32]).unwrap();
@@ -41,7 +45,7 @@ fn threads_can_hold_guards_on_one_value() {
         for _ in 0..THREADS {
             s.spawn(|| {
                 start.wait();
-                for _ in 0..2_000 {
+                for _ in 0..ROUNDS {
                     assert_eq!(*secret.expose_guarded().unwrap(), [7u8; 32]);
                 }
             });
@@ -165,12 +169,12 @@ fn threads_can_compare_and_clone_while_others_hold_guards() {
     let same = secret.try_clone().unwrap();
     std::thread::scope(|s| {
         s.spawn(|| {
-            for _ in 0..5_000 {
+            for _ in 0..ROUNDS {
                 assert_eq!(&*secret.expose_guarded().unwrap(), "hunter2");
             }
         });
         s.spawn(|| {
-            for _ in 0..5_000 {
+            for _ in 0..ROUNDS {
                 assert!(secret == same);
                 match secret.try_clone() {
                     Ok(clone) => assert!(clone == same),
