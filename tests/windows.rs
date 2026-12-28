@@ -1,5 +1,5 @@
 //! Memory locks on Windows, across guarded access.
-#![cfg(all(windows, feature = "mlock"))]
+#![cfg(all(windows, feature = "mlock", feature = "guard-pages"))]
 
 use shrouded::{Expose, ExposeGuarded, ExposeGuardedMut, Policy, ShroudBuilder, ShroudedArray};
 use windows_sys::Win32::System::ProcessStatus::{
