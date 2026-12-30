@@ -190,10 +190,11 @@ each secret takes three pages.
 
 Linux also limits how many memory maps a process has (`vm.max_map_count`, 65,530
 by default). Each secret takes about two, so that runs out at about 32,000
-secrets. Past either limit, `BestEffort` goes on with less protection, and
-`shrouded::protection_failures()` counts what is missing. If there is no memory
-at all, creating a secret returns an error. **Handle that error.** Turning it
-into an empty value with `.ok()` can lose the secret for good.
+secrets. Past the lock limit, `BestEffort` goes on with less protection, and
+`shrouded::protection_failures()` counts what is missing. Creating a secret
+returns an error when there are no memory maps left, or no memory. **Handle that
+error.** Turning it into an empty value with `.ok()` can lose the secret for
+good.
 
 `expose_guarded()` adds two `mprotect` syscalls per access; `expose()` avoids
 this at the cost of keeping memory readable between accesses.

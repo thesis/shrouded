@@ -42,8 +42,9 @@ pub struct ProtectionFailures {
     /// Values that are not locked into RAM, and can be written to swap. The
     /// usual cause is a low `RLIMIT_MEMLOCK`.
     pub lock: usize,
-    /// Values with no guard pages around them. The usual cause on Linux is the
-    /// limit on memory maps, `vm.max_map_count`.
+    /// Values with no guard pages around them. The usual cause is a process
+    /// that has called `mlockall(MCL_FUTURE)`, where guard pages count against
+    /// `RLIMIT_MEMLOCK` too.
     pub guard_pages: usize,
     /// Values that a core dump would include, on a system that can leave them
     /// out.
