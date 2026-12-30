@@ -5,13 +5,17 @@
 pub enum Policy {
     /// Best effort: attempt protection, fall back gracefully on failure.
     ///
-    /// This is the recommended default for most applications. Memory will be
-    /// protected when possible, but the application will continue to function
-    /// even if mlock or guard pages are unavailable (e.g., due to resource
-    /// limits or platform restrictions). On Android, `RLIMIT_MEMLOCK` is
-    /// typically 64 KB, so mlock will fail once that budget is exhausted.
-    /// In debug builds, a diagnostic is printed when a protection fails.
-    /// [`protection_failures`](crate::protection_failures) counts these.
+    /// This is the recommended default for most applications. If the system
+    /// refuses to lock a secret, surround it with guard pages or keep it out of
+    /// core dumps, the secret is created without that protection.
+    /// [`protection_failures`](crate::protection_failures) counts these, and
+    /// debug builds print a diagnostic. On Android, `RLIMIT_MEMLOCK` is
+    /// typically 64 KB, so locking fails once that budget is exhausted.
+    ///
+    /// Creating a secret still returns an error if there is no memory for it.
+    /// On Linux that includes reaching the limit on memory maps
+    /// (`vm.max_map_count`), at about 32,000 secrets by default. Handle that
+    /// error: the secret was not stored.
     #[default]
     BestEffort,
 
